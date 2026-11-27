@@ -9,7 +9,7 @@ export const jurusanVocab = {
         ["typography", "tipografi / seni huruf"],
         ["vector", "vektor / format grafis digital"],
         ["resolution", "resolusi gambar"],
-        ["レイアウト", "layout / tata letak"], // bisa disesuaikan atau pakai bahasa inggris-indonesia
+        ["layout", "tata letak"],
         ["brand identity", "identitas merek"],
         ["color palette", "palet warna"],
         ["illustration", "ilustrasi"],

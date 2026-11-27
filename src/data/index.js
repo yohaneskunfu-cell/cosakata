@@ -1,12 +1,12 @@
-import { warna } from './warna';
-import { hewan } from './hewan';
-import { makanan } from './makanan';
-import { keluarga } from './keluarga';
-import { tubuh } from './tubuh';
-import { kerja } from './kerja'; // Ubah dari './kerj' menjadi './kerja'
-import { sifat } from './sifat';
-import { waktu } from './waktu';
-import { feelings } from "./feelings";
+import { warna } from './warna.js';
+import { hewan } from './hewan.js';
+import { makanan } from './makanan.js';
+import { keluarga } from './keluarga.js';
+import { tubuh } from './tubuh.js';
+import { kerja } from './kerja.js';
+import { sifat } from './sifat.js';
+import { waktu } from './waktu.js';
+import { feelings } from './feelings.js';
 
 export const categories = {
   warna,
@@ -19,3 +19,9 @@ export const categories = {
   waktu,
   feelings,
 };
+
+export { pekerjaanData } from './Pekerjaan.js';
+export { transportasiData } from './transportasi.js';
+export { rumahData } from './rumah.js';
+export { jurusanVocab } from './jurusan.js';
+export { tambahanData } from './tambahan.js';

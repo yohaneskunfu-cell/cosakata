@@ -1,4 +1,4 @@
-// Simpan file ini di ./data/Pekerjan.js
+// Data kosakata pekerjaan
 export const pekerjaanData = {
   name: "Pekerjaan",
   emoji: "💼",

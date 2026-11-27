@@ -1,5 +1,8 @@
 {
   "appId": "com.yohanis.kosakatayuk",
   "appName": "Kosakata Yuk",
-  "webDir": "dist"
+  "webDir": "dist",
+  "server": {
+    "cleartext": true
+  }
 }

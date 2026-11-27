@@ -1,1 +1,128 @@
 @import "tailwindcss";
+
+:root {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --bg: #eef3f0;
+  --bg-soft: #f8faf9;
+  --surface: rgba(255, 255, 255, 0.82);
+  --surface-solid: #fbfdfc;
+  --line: #dfe7e2;
+  --text: #1f2b27;
+  --muted: #687872;
+  --accent: #4a6b5f;
+  --accent-soft: #e3ede8;
+  --shadow: 0 10px 30px rgba(52, 76, 67, 0.06);
+}
+
+html { scroll-behavior: smooth; }
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+#root { min-height: 100vh; }
+
+::selection { background: #bfd2c8; color: #1d332b; }
+
+* { -webkit-tap-highlight-color: transparent; }
+
+/* Latar aplikasi */
+.app-shell {
+  position: relative;
+  isolation: isolate;
+  background:
+    radial-gradient(900px 520px at 8% -8%, rgba(143, 179, 163, 0.28), transparent 62%),
+    radial-gradient(760px 460px at 100% 0%, rgba(183, 206, 196, 0.24), transparent 60%),
+    linear-gradient(180deg, #f4f8f5 0%, #e9f0ec 100%);
+}
+
+.app-shell-dark {
+  --bg: #14181a;
+  --text: #dce5e1;
+  --muted: #91a09a;
+  --accent: #a8ccb9;
+  --line: #2c3438;
+  --surface: rgba(29, 35, 38, 0.85);
+  --surface-solid: #1d2326;
+  background:
+    radial-gradient(900px 540px at 10% -10%, rgba(111, 145, 132, 0.22), transparent 62%),
+    radial-gradient(760px 460px at 100% 0%, rgba(80, 110, 99, 0.18), transparent 60%),
+    linear-gradient(180deg, #171d1f 0%, #121617 100%);
+}
+
+/* Kaca / glassmorphism */
+.glass {
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  backdrop-filter: blur(16px) saturate(150%);
+}
+
+/* Interaksi kartu */
+.hover-lift {
+  transition: transform 0.22s ease, box-shadow 0.22s ease, border-color 0.22s ease;
+}
+.hover-lift:hover {
+  transform: translateY(-3px);
+  box-shadow: var(--shadow);
+}
+
+/* Animasi masuk */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes scaleIn {
+  from { opacity: 0; transform: scale(0.97); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes floaty {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
+}
+
+.anim-fade-up { animation: fadeUp 0.45s ease both; }
+.anim-fade-in { animation: fadeIn 0.3s ease both; }
+.anim-scale-in { animation: scaleIn 0.28s ease both; }
+.anim-float { animation: floaty 4s ease-in-out infinite; }
+
+/* Muncul berurutan untuk anak grid */
+.stagger > * { animation: fadeUp 0.45s ease both; }
+.stagger > *:nth-child(2) { animation-delay: 0.04s; }
+.stagger > *:nth-child(3) { animation-delay: 0.08s; }
+.stagger > *:nth-child(4) { animation-delay: 0.12s; }
+.stagger > *:nth-child(5) { animation-delay: 0.16s; }
+.stagger > *:nth-child(6) { animation-delay: 0.2s; }
+.stagger > *:nth-child(7) { animation-delay: 0.24s; }
+.stagger > *:nth-child(8) { animation-delay: 0.28s; }
+.stagger > *:nth-child(n + 9) { animation-delay: 0.32s; }
+
+/* Scrollbar halus */
+.scrollbar-soft { scrollbar-width: thin; scrollbar-color: #b9cbc2 transparent; }
+.scrollbar-soft::-webkit-scrollbar { width: 8px; height: 8px; }
+.scrollbar-soft::-webkit-scrollbar-track { background: transparent; }
+.scrollbar-soft::-webkit-scrollbar-thumb {
+  background: #c3d3ca;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+.scrollbar-soft::-webkit-scrollbar-thumb:hover { background: #a9beb3; background-clip: content-box; }
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-fade-up,
+  .anim-fade-in,
+  .anim-scale-in,
+  .anim-float,
+  .stagger > * {
+    animation: none;
+  }
+  .hover-lift:hover { transform: none; }
+}

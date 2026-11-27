@@ -1,4 +1,4 @@
-// src/data/Rumah.js
+// src/data/rumah.js
 
 export const rumahData = {
   name: "Rumah & Ruangan",

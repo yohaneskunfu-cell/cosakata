@@ -1,4 +1,4 @@
-// Simpan sebagai: src/data/tambahan.js
+// src/data/tambahan.js
 // Format tiap kata: [bahasa Inggris, bahasa Indonesia]
 export const tambahanData = {
   m_sapaan: {
