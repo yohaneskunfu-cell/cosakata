@@ -356,7 +356,7 @@ class SqliteStore {
     return rowToFriendship(this.db.prepare(`
       SELECT * FROM friendships
       WHERE (requester_id = ? AND receiver_id = ?) OR (requester_id = ? AND receiver_id = ?)
-      ORDER BY created_at DESC LIMIT 1
+      ORDER BY (status = 'accepted') DESC, created_at DESC LIMIT 1
     `).get(userA, userB, userB, userA));
   }
 
@@ -372,8 +372,13 @@ class SqliteStore {
   }
 
   async areFriends(userA, userB) {
-    const friendship = await this.findFriendship(userA, userB);
-    return !!friendship && friendship.status === 'accepted';
+    const row = this.db.prepare(`
+      SELECT 1 AS ok FROM friendships
+      WHERE status = 'accepted'
+        AND ((requester_id = ? AND receiver_id = ?) OR (requester_id = ? AND receiver_id = ?))
+      LIMIT 1
+    `).get(userA, userB, userB, userA);
+    return !!row;
   }
 
   async createFriendship(friendship) {
@@ -792,7 +797,7 @@ class MysqlStore {
     const rows = await this.query(`
       SELECT * FROM friendships
       WHERE (requester_id = ? AND receiver_id = ?) OR (requester_id = ? AND receiver_id = ?)
-      ORDER BY created_at DESC LIMIT 1
+      ORDER BY (status = 'accepted') DESC, created_at DESC LIMIT 1
     `, [userA, userB, userB, userA]);
     return rowToFriendship(rows[0]);
   }
@@ -811,8 +816,13 @@ class MysqlStore {
   }
 
   async areFriends(userA, userB) {
-    const friendship = await this.findFriendship(userA, userB);
-    return !!friendship && friendship.status === 'accepted';
+    const rows = await this.query(`
+      SELECT id FROM friendships
+      WHERE status = 'accepted'
+        AND ((requester_id = ? AND receiver_id = ?) OR (requester_id = ? AND receiver_id = ?))
+      LIMIT 1
+    `, [userA, userB, userB, userA]);
+    return rows.length > 0;
   }
 
   async createFriendship(friendship) {

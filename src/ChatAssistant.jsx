@@ -257,6 +257,12 @@ export default function ChatAssistant({ isOpen, onClose, user, isDarkMode, jwt, 
         setMessages(prev => prev.slice(0, -1));
         return;
       }
+      if (r?.status === 503) {
+        // Server AI belum dikonfigurasi (mis. API key belum diisi): tetap jawab dari kamus lokal.
+        setUsingLocal(true);
+        setMessages(prev => [...prev, { role: 'assistant', content: answerFromLocal(userMessage, categories) }]);
+        return;
+      }
       if (!r || r.status === 0) throw new Error('network_error');
       const data = r.data || {};
       if (!r.ok) serverError = data?.error || `Server mengembalikan status ${r.status}.`;

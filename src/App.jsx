@@ -15,10 +15,11 @@ import { transportasiData } from "./data/transportasi";
 import { rumahData } from "./data/rumah";
 import { jurusanVocab } from "./data/jurusan";
 import { tambahanData } from "./data/tambahan";
-import { API_BASE, LS, api, isJwtExpired, stripSecret } from './services/api';
+import { API_BASE, LS, api, isJwtExpired, isLegacyJwt, stripSecret } from './services/api';
 import { focusRing as appFocusRing, getFieldClass, getTheme } from './theme/theme';
 import { EmptyText as BaseEmptyText, IconTile as BaseIconTile, Logo as BaseLogo } from './components/UiPrimitives';
 import BottomNav from './components/BottomNav';
+import InstallApkEdgeButton from './components/InstallApkEdgeButton';
 import { useFriends } from './features/friends/useFriends';
 import FriendsPage from './features/friends/FriendsPage';
 import { useAdminChannel } from './features/messages/useAdminChannel';
@@ -49,6 +50,8 @@ function numberToWords(n) {
 
 const shuffle = (arr) => [...arr].sort(() => Math.random() - 0.5);
 const uid = (p = '') => p + Date.now() + Math.random().toString(36).slice(2, 7);
+const SESSION_SCHEMA = 2;
+const INSTALL_BUTTON_SIDE = 'right';
 
 // Token sekali pakai (acak kriptografis)
 const genTokenCode = () => {
@@ -377,7 +380,7 @@ export default function App() {
       setAnnSeen(LS.get('kosakata_ann_seen_' + value.user.id, 0));
     };
 
-    if (!stored?.user?.id || !stored.jwt || isJwtExpired(stored.jwt)) {
+    if (!stored?.user?.id || !stored.jwt || stored.authSchema !== SESSION_SCHEMA || isJwtExpired(stored.jwt) || isLegacyJwt(stored.jwt)) {
       clearSession('');
       finish();
       return () => { cancelled = true; };
@@ -387,7 +390,7 @@ export default function App() {
       const r = await api('/api/me', { jwt: stored.jwt, suppressUnauthorized: true });
       if (cancelled) return;
       if (r?.ok && r.data?.id) {
-        restore({ user: stripSecret(r.data), jwt: stored.jwt });
+        restore({ authSchema: SESSION_SCHEMA, user: stripSecret(r.data), jwt: stored.jwt });
       } else if (!r || (r.status && r.status !== 0 && r.status !== 500)) {
         clearSession('');
       } else {
@@ -686,7 +689,7 @@ export default function App() {
   /* ---------------- AUTH ---------------- */
   const startSession = (rawUser, jwt) => {
     const safe = stripSecret(rawUser);
-    const s = { user: safe, jwt };
+    const s = { authSchema: SESSION_SCHEMA, user: safe, jwt };
     LS.set('kosakata_session', s);
     sessionRef.current = s;
     setSession(s);
@@ -1216,6 +1219,7 @@ export default function App() {
             </form>
           )}
         </div>
+        <InstallApkEdgeButton side={INSTALL_BUTTON_SIDE} theme={theme} />
       </div>
     );
   }
@@ -2810,6 +2814,12 @@ export default function App() {
           </div>
         )}
       </div>
+
+      <InstallApkEdgeButton
+        side={INSTALL_BUTTON_SIDE}
+        theme={theme}
+        inactive={isChatOpen || isSidebarOpen || !!editingAccount}
+      />
 
       <ChatAssistant key={user?.id || 'anon'} isOpen={isChatOpen} onClose={closeChat} user={user?.name || 'Siswa'} isDarkMode={isDarkMode} jwt={session?.jwt} categories={categories} />
 
