@@ -2815,11 +2815,7 @@ export default function App() {
         )}
       </div>
 
-      <InstallApkEdgeButton
-        side={INSTALL_BUTTON_SIDE}
-        theme={theme}
-        inactive={isChatOpen || isSidebarOpen || !!editingAccount}
-      />
+      <InstallApkEdgeButton side={INSTALL_BUTTON_SIDE} theme={theme} />
 
       <ChatAssistant key={user?.id || 'anon'} isOpen={isChatOpen} onClose={closeChat} user={user?.name || 'Siswa'} isDarkMode={isDarkMode} jwt={session?.jwt} categories={categories} />
 
