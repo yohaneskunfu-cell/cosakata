@@ -1,14 +1,6 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { Send, X, Sparkles, Bot, Trash2 } from 'lucide-react';
-
-const API_BASE = (() => {
-  const envBase = String(import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
-  if (envBase) return envBase;
-  if (typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.()) {
-    return 'http://10.0.2.2:5000';
-  }
-  return '';
-})();
+import { api } from './services/api';
 
 const QUICK_PROMPTS = [
   'Arti kata "improve" dan contoh kalimat',
@@ -212,13 +204,11 @@ export default function ChatAssistant({ isOpen, onClose, user, isDarkMode, jwt, 
     let cancelled = false;
     const generation = historyGenRef.current;
     const loadHistory = async () => {
+      const r = await api('/api/chat/history?limit=100', { jwt });
+      if (!r?.ok || !Array.isArray(r.data)) return;
       try {
-        const res = await fetch(`${API_BASE}/api/chat/history?limit=100`, {
-          headers: { Authorization: 'Bearer ' + jwt },
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (cancelled || generation !== historyGenRef.current || !Array.isArray(data) || data.length === 0) return;
+        const data = r.data;
+        if (cancelled || generation !== historyGenRef.current || data.length === 0) return;
         setMessages(prev => {
           // Jangan timpa percakapan yang sudah berjalan di layar
           if (prev.length > 1) return prev;
@@ -250,8 +240,6 @@ export default function ChatAssistant({ isOpen, onClose, user, isDarkMode, jwt, 
     setMessages(nextMessages);
     setLoading(true);
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
     let serverError = '';
     try {
       const history = messages
@@ -259,22 +247,19 @@ export default function ChatAssistant({ isOpen, onClose, user, isDarkMode, jwt, 
         .slice(-12)
         .map(m => ({ role: m.role, content: m.content }));
 
-      const res = await fetch(API_BASE + '/api/asisten-kosakata', {
+      const r = await api('/api/asisten-kosakata', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(jwt ? { Authorization: 'Bearer ' + jwt } : {}),
-        },
-        body: JSON.stringify({ message: userMessage, history }),
-        signal: controller.signal,
+        body: { message: userMessage, history },
+        jwt,
+        timeoutMs: 20000,
       });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
+      if (r?.status === 401) {
         setMessages(prev => prev.slice(0, -1));
-        window.dispatchEvent(new CustomEvent('kosakata:unauthorized'));
         return;
       }
-      if (!res.ok) serverError = data?.error || `Server mengembalikan status ${res.status}.`;
+      if (!r || r.status === 0) throw new Error('network_error');
+      const data = r.data || {};
+      if (!r.ok) serverError = data?.error || `Server mengembalikan status ${r.status}.`;
       else if (!data?.reply) serverError = 'AI tidak memberikan jawaban.';
       if (serverError) {
         setMessages(prev => [...prev, { role: 'assistant', content: `Maaf, ${serverError}` }]);
@@ -288,7 +273,6 @@ export default function ChatAssistant({ isOpen, onClose, user, isDarkMode, jwt, 
       setUsingLocal(true);
       setMessages(prev => [...prev, { role: 'assistant', content: answerFromLocal(userMessage, categories) }]);
     } finally {
-      clearTimeout(timer);
       setLoading(false);
       setTimeout(() => inputRef.current?.focus(), 50);
     }
@@ -306,15 +290,8 @@ export default function ChatAssistant({ isOpen, onClose, user, isDarkMode, jwt, 
     setInput('');
     setUsingLocal(false);
     if (jwt) {
-      try {
-        const res = await fetch(`${API_BASE}/api/chat/history`, {
-          method: 'DELETE',
-          headers: { Authorization: 'Bearer ' + jwt },
-        });
-        if (!res.ok) alert('Gagal menghapus riwayat chat di server.');
-      } catch {
-        alert('Gagal menghapus riwayat chat di server.');
-      }
+      const r = await api('/api/chat/history', { method: 'DELETE', jwt });
+      if (r && !r.ok) alert('Gagal menghapus riwayat chat di server.');
     }
     setTimeout(() => inputRef.current?.focus(), 50);
   };

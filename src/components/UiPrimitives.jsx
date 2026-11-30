@@ -1,4 +1,4 @@
-import { BookOpen } from 'lucide-react';
+import { BookOpen, Inbox } from 'lucide-react';
 import { focusRing } from '../theme/theme';
 
 export const IconTile = ({ Icon, emoji, size = 'md', className = '', theme }) => {
@@ -11,9 +11,13 @@ export const IconTile = ({ Icon, emoji, size = 'md', className = '', theme }) =>
   );
 };
 
-export const EmptyText = ({ children, theme }) => (
-  <div className="p-8 text-center">
-    <p className={`text-sm ${theme.subText}`}>{children}</p>
+export const EmptyText = ({ children, theme, Icon = Inbox, title, description }) => (
+  <div className="px-6 py-10 text-center">
+    <div className={`w-12 h-12 mx-auto rounded-2xl flex items-center justify-center ${theme.chip}`}>
+      <Icon className={`w-5 h-5 ${theme.accentText}`} strokeWidth={1.6} />
+    </div>
+    <p className={`text-sm font-semibold mt-3 ${theme.titleText}`}>{title || children}</p>
+    {description && <p className={`text-xs mt-1 max-w-xs mx-auto leading-relaxed ${theme.subText}`}>{description}</p>}
   </div>
 );
 

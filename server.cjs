@@ -39,11 +39,16 @@ function getStorePromise() {
 }
 const PORT = process.env.PORT || 5000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
-const CONFIG_ERROR = (IS_PRODUCTION && !process.env.JWT_SECRET)
-  ? 'JWT_SECRET wajib diisi saat NODE_ENV=production.'
+const DEV_JWT_SECRET = 'kosakata-yuk-dev-secret';
+const JWT_SECRET = process.env.JWT_SECRET || DEV_JWT_SECRET;
+const CONFIG_ERROR = IS_PRODUCTION
+  ? (!process.env.JWT_SECRET
+    ? 'JWT_SECRET wajib diisi saat NODE_ENV=production.'
+    : (JWT_SECRET === DEV_JWT_SECRET
+      ? 'JWT_SECRET tidak boleh memakai nilai default; gunakan nilai acak yang tetap.'
+      : null))
   : null;
 if (CONFIG_ERROR) console.error(CONFIG_ERROR);
-const JWT_SECRET = process.env.JWT_SECRET || 'kosakata-yuk-dev-secret';
 const DB_PATH = process.env.DB_PATH || (process.env.VERCEL ? path.join('/tmp', 'database.sqlite') : path.join(__dirname, 'database.sqlite'));
 
 const allowedOrigins = String(process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
@@ -67,6 +72,7 @@ CREATE TABLE IF NOT EXISTS users (
   password_hash VARCHAR(255) NOT NULL,
   role VARCHAR(20) NOT NULL,
   token TEXT,
+  token_version INTEGER NOT NULL DEFAULT 0,
   is_bn INTEGER NOT NULL DEFAULT 0,
   connected_teacher VARCHAR(64),
   teacher_name VARCHAR(128),
@@ -154,6 +160,11 @@ CREATE TABLE IF NOT EXISTS study_shares (
   created_at BIGINT NOT NULL,
   read_at BIGINT
 );
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+  jti VARCHAR(64) PRIMARY KEY,
+  user_id VARCHAR(64),
+  expires_at BIGINT NOT NULL
+);
 `;
 
 function rowToUser(row) {
@@ -167,6 +178,7 @@ function rowToUser(row) {
     passwordHash: row.password_hash,
     role: row.role,
     token: row.token || null,
+    tokenVersion: Number(row.token_version) || 0,
     isBN: !!Number(row.is_bn),
     connectedTeacher: row.connected_teacher,
     teacherName: row.teacher_name,
@@ -285,6 +297,7 @@ class SqliteStore {
 
   async init() {
     this.db.exec(SCHEMA);
+    try { this.db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;'); } catch { /* kolom sudah ada */ }
     try { this.db.exec('ALTER TABLE users ADD COLUMN avatar LONGTEXT;'); } catch { /* kolom sudah ada */ }
     try { this.db.exec('ALTER TABLE messages ADD COLUMN edited_at BIGINT;'); } catch { /* kolom sudah ada */ }
     try { this.db.exec('ALTER TABLE messages ADD COLUMN deleted_at BIGINT;'); } catch { /* kolom sudah ada */ }
@@ -500,7 +513,7 @@ class SqliteStore {
   }
 
   async listChatMessages(userId, limit = 100) {
-    const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const safeLimit = Math.min(Math.max(Math.floor(Number(limit)) || 100, 1), 500);
     return this.db.prepare(`
       SELECT * FROM chat_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT ?
     `).all(userId, safeLimit)
@@ -544,12 +557,24 @@ class SqliteStore {
     this.db.prepare('UPDATE users SET token = ? WHERE id = ?').run(token || null, id);
   }
 
+  async revokeToken(jti, userId, expiresAt) {
+    this.db.prepare('INSERT OR IGNORE INTO revoked_tokens (jti, user_id, expires_at) VALUES (?, ?, ?)').run(jti, userId || null, expiresAt);
+    this.db.prepare('DELETE FROM revoked_tokens WHERE expires_at <= ?').run(Date.now());
+  }
+
+  async isTokenRevoked(jti) {
+    if (!jti) return false;
+    const row = this.db.prepare('SELECT 1 AS revoked FROM revoked_tokens WHERE jti = ? AND expires_at > ?').get(jti, Date.now());
+    return !!row;
+  }
+
   async updateUser(id, fields) {
     const sets = [];
     const params = [];
     if (fields.name != null) { sets.push('nama = ?', 'name = ?'); params.push(fields.name, fields.name); }
     if (fields.username != null) { sets.push('username = ?'); params.push(fields.username); }
     if (fields.passwordHash != null) { sets.push('password_hash = ?'); params.push(fields.passwordHash); }
+    if (fields.tokenVersion != null) { sets.push('token_version = ?'); params.push(fields.tokenVersion); }
     if (fields.avatar !== undefined) { sets.push('avatar = ?'); params.push(fields.avatar || null); }
     if (fields.isBN != null) { sets.push('is_bn = ?'); params.push(fields.isBN ? 1 : 0); }
     if (fields.connectedTeacher !== undefined) { sets.push('connected_teacher = ?'); params.push(fields.connectedTeacher || null); }
@@ -565,12 +590,13 @@ class SqliteStore {
     this.db.prepare('DELETE FROM friendships WHERE requester_id = ? OR receiver_id = ?').run(id, id);
     this.db.prepare('DELETE FROM study_shares WHERE from_user_id = ? OR to_user_id = ?').run(id, id);
     this.db.prepare('DELETE FROM chat_messages WHERE user_id = ?').run(id);
+    this.db.prepare('DELETE FROM quiz_results WHERE user_id = ?').run(id);
     return info.changes > 0;
   }
 
   async addQuizResult(result) {
     this.db.prepare(`
-      INSERT INTO quiz_results (id, user_id, username, quiz_id, title, score, total, percentage, details, created_at)
+      INSERT OR IGNORE INTO quiz_results (id, user_id, username, quiz_id, title, score, total, percentage, details, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       result.id, result.userId || null, result.username || null, result.quizId || null,
@@ -598,7 +624,7 @@ class SqliteStore {
 
   async addTokens(tokens) {
     const insert = this.db.prepare(`
-      INSERT INTO tokens (code, teacher_id, teacher_name, used, used_by, used_at, created_at)
+      INSERT OR IGNORE INTO tokens (code, teacher_id, teacher_name, used, used_by, used_at, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
     this.db.exec('BEGIN');
@@ -665,7 +691,8 @@ class SqliteStore {
 /*  MySQL (dipakai bila MYSQL* atau DATABASE_URL diisi)                */
 /* ------------------------------------------------------------------ */
 class MysqlStore {
-  constructor() {
+  constructor({ skipPool = false } = {}) {
+    if (skipPool) return;
     const mysql = require('mysql2/promise');
     const connection = process.env.DATABASE_URL || process.env.MYSQL_URL;
     let options;
@@ -695,6 +722,7 @@ class MysqlStore {
   async init() {
     const statements = SCHEMA.split(';').map(s => s.trim()).filter(Boolean);
     for (const sql of statements) await this.pool.query(sql);
+    try { await this.pool.query('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0'); } catch { /* kolom sudah ada */ }
     try { await this.pool.query('ALTER TABLE users ADD COLUMN avatar LONGTEXT'); } catch { /* kolom sudah ada */ }
     try { await this.pool.query('ALTER TABLE messages ADD COLUMN edited_at BIGINT'); } catch { /* kolom sudah ada */ }
     try { await this.pool.query('ALTER TABLE messages ADD COLUMN deleted_at BIGINT'); } catch { /* kolom sudah ada */ }
@@ -925,7 +953,7 @@ class MysqlStore {
   }
 
   async listChatMessages(userId, limit = 100) {
-    const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const safeLimit = Math.min(Math.max(Math.floor(Number(limit)) || 100, 1), 500);
     const rows = await this.query(
       `SELECT * FROM chat_messages WHERE user_id = ? ORDER BY created_at DESC LIMIT ${safeLimit}`,
       [userId],
@@ -969,12 +997,24 @@ class MysqlStore {
     await this.query('UPDATE users SET token = ? WHERE id = ?', [token || null, id]);
   }
 
+  async revokeToken(jti, userId, expiresAt) {
+    await this.query('INSERT IGNORE INTO revoked_tokens (jti, user_id, expires_at) VALUES (?, ?, ?)', [jti, userId || null, expiresAt]);
+    await this.query('DELETE FROM revoked_tokens WHERE expires_at <= ?', [Date.now()]);
+  }
+
+  async isTokenRevoked(jti) {
+    if (!jti) return false;
+    const rows = await this.query('SELECT 1 AS revoked FROM revoked_tokens WHERE jti = ? AND expires_at > ?', [jti, Date.now()]);
+    return rows.length > 0;
+  }
+
   async updateUser(id, fields) {
     const sets = [];
     const params = [];
     if (fields.name != null) { sets.push('nama = ?', 'name = ?'); params.push(fields.name, fields.name); }
     if (fields.username != null) { sets.push('username = ?'); params.push(fields.username); }
     if (fields.passwordHash != null) { sets.push('password_hash = ?'); params.push(fields.passwordHash); }
+    if (fields.tokenVersion != null) { sets.push('token_version = ?'); params.push(fields.tokenVersion); }
     if (fields.avatar !== undefined) { sets.push('avatar = ?'); params.push(fields.avatar || null); }
     if (fields.isBN != null) { sets.push('is_bn = ?'); params.push(fields.isBN ? 1 : 0); }
     if (fields.connectedTeacher !== undefined) { sets.push('connected_teacher = ?'); params.push(fields.connectedTeacher || null); }
@@ -990,11 +1030,12 @@ class MysqlStore {
     await this.query('DELETE FROM friendships WHERE requester_id = ? OR receiver_id = ?', [id, id]);
     await this.query('DELETE FROM study_shares WHERE from_user_id = ? OR to_user_id = ?', [id, id]);
     await this.query('DELETE FROM chat_messages WHERE user_id = ?', [id]);
+    await this.query('DELETE FROM quiz_results WHERE user_id = ?', [id]);
   }
 
   async addQuizResult(result) {
     await this.query(`
-      INSERT INTO quiz_results (id, user_id, username, quiz_id, title, score, total, percentage, details, created_at)
+      INSERT IGNORE INTO quiz_results (id, user_id, username, quiz_id, title, score, total, percentage, details, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       result.id, result.userId || null, result.username || null, result.quizId || null,
@@ -1030,7 +1071,7 @@ class MysqlStore {
       await conn.beginTransaction();
       for (const token of tokens) {
         await conn.execute(`
-          INSERT INTO tokens (code, teacher_id, teacher_name, used, used_by, used_at, created_at)
+          INSERT IGNORE INTO tokens (code, teacher_id, teacher_name, used, used_by, used_at, created_at)
           VALUES (?, ?, ?, 0, NULL, NULL, ?)
         `, [token.code, token.teacherId, token.teacherName, token.createdAt]);
       }
@@ -1092,7 +1133,123 @@ class MysqlStore {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/*  Turso / libSQL (dipakai bila TURSO_DATABASE_URL diisi)              */
+/* ------------------------------------------------------------------ */
+class LibsqlStore extends MysqlStore {
+  constructor() {
+    super({ skipPool: true });
+    const { createClient } = require('@libsql/client');
+    const url = String(process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || '').trim();
+    const authToken = String(process.env.TURSO_AUTH_TOKEN || process.env.LIBSQL_AUTH_TOKEN || '').trim();
+    this.client = createClient({ url, ...(authToken ? { authToken } : {}) });
+  }
+
+  async init() {
+    await this.client.executeMultiple(SCHEMA);
+    for (const sql of [
+      'ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE users ADD COLUMN avatar LONGTEXT',
+      'ALTER TABLE messages ADD COLUMN edited_at BIGINT',
+      'ALTER TABLE messages ADD COLUMN deleted_at BIGINT',
+      'ALTER TABLE friendships ADD COLUMN receiver_id VARCHAR(64)',
+    ]) {
+      try { await this.client.execute(sql); } catch { /* kolom sudah ada */ }
+    }
+    try {
+      await this.client.execute('UPDATE friendships SET receiver_id = addressee_id WHERE receiver_id IS NULL AND addressee_id IS NOT NULL');
+    } catch { /* kolom lama tidak ada */ }
+  }
+
+  async query(sql, params = []) {
+    const result = await this.client.execute({ sql, args: params });
+    if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql)) return result.rows;
+    return { affectedRows: Number(result.rowsAffected) };
+  }
+
+  async revokeToken(jti, userId, expiresAt) {
+    await this.client.execute({
+      sql: 'INSERT OR IGNORE INTO revoked_tokens (jti, user_id, expires_at) VALUES (?, ?, ?)',
+      args: [jti, userId || null, expiresAt],
+    });
+    await this.client.execute({
+      sql: 'DELETE FROM revoked_tokens WHERE expires_at <= ?',
+      args: [Date.now()],
+    });
+  }
+
+  async addVocabulary(items) {
+    for (const item of items) {
+      await this.client.execute({
+        sql: `
+          INSERT OR IGNORE INTO vocabulary_words (id, category_key, category_name, english, indonesian, emoji, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `,
+        args: [
+          item.id, item.categoryKey, item.categoryName,
+          item.english, item.indonesian, item.emoji || null, item.createdAt,
+        ],
+      });
+    }
+    return items.length;
+  }
+
+  async addQuizResult(result) {
+    await this.client.execute({
+      sql: `
+        INSERT OR IGNORE INTO quiz_results (id, user_id, username, quiz_id, title, score, total, percentage, details, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      args: [
+        result.id, result.userId || null, result.username || null, result.quizId || null,
+        result.title || null, Number(result.score) || 0, Number(result.total) || 0,
+        Number(result.percentage) || 0, result.details ? JSON.stringify(result.details) : null,
+        result.createdAt || Date.now(),
+      ],
+    });
+    return result;
+  }
+
+  async saveRecord(kind, item) {
+    const record = { ...item, ts: Date.now() };
+    await this.client.execute({
+      sql: 'INSERT OR REPLACE INTO records (kind, id, data, created_at) VALUES (?, ?, ?, ?)',
+      args: [kind, String(item.id), JSON.stringify(record), record.ts],
+    });
+    return record;
+  }
+
+  async addTokens(tokens) {
+    for (const token of tokens) {
+      await this.client.execute({
+        sql: `
+          INSERT OR IGNORE INTO tokens (code, teacher_id, teacher_name, used, used_by, used_at, created_at)
+          VALUES (?, ?, ?, 0, NULL, NULL, ?)
+        `,
+        args: [token.code, token.teacherId, token.teacherName, token.createdAt],
+      });
+    }
+    return tokens;
+  }
+
+  async close() {
+    this.client.close();
+  }
+}
+
 async function createStore() {
+  const tursoUrl = String(process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || '').trim();
+  if (tursoUrl) {
+    try {
+      const store = new LibsqlStore();
+      await store.init();
+      console.log('Database: Turso/libSQL');
+      return store;
+    } catch (err) {
+      console.error('Turso/libSQL gagal terhubung:', err.message);
+      if (IS_PRODUCTION) throw err;
+    }
+  }
   const hasMysql = Boolean(
     process.env.DATABASE_URL || process.env.MYSQL_URL || process.env.MYSQLHOST,
   );
@@ -1124,7 +1281,17 @@ const SEED_USERS = [
 ];
 
 function makeToken(user) {
-  return jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+  return jwt.sign(
+    {
+      id: user.id,
+      username: user.username || null,
+      role: user.role,
+      ver: Number(user.tokenVersion) || 0,
+      jti: crypto.randomUUID(),
+    },
+    JWT_SECRET,
+    { expiresIn: '7d' }
+  );
 }
 
 function publicUser(user) {
@@ -1154,6 +1321,7 @@ function canMonitorLogs(user) {
 
 async function messagePermission(store, me, other, acceptedFriendIds = null) {
   if (!me || !other || me.id === other.id) return null;
+  if (isStaffRole(me) || isStaffRole(other)) return 'send';
   if (me.role !== 'siswa' || other.role !== 'siswa') return null;
   const areFriends = acceptedFriendIds
     ? acceptedFriendIds.has(other.id)
@@ -1187,9 +1355,16 @@ async function authUser(store, req) {
   if (!header.startsWith('Bearer ')) return null;
   try {
     const token = header.slice(7);
+    if (!token) return null;
     const payload = jwt.verify(token, JWT_SECRET);
-    const user = await store.findUserById(payload.id);
-    if (!user || !user.token || user.token !== token) return null;
+    const userId = payload.id || payload.userId || payload.sub;
+    if (!userId) return null;
+    if (await store.isTokenRevoked(payload.jti)) return null;
+    const user = await store.findUserById(userId);
+    if (!user) return null;
+    if (payload.ver !== undefined && payload.ver !== (Number(user.tokenVersion) || 0)) return null;
+    if (payload.role && payload.role !== user.role) return null;
+    if (!payload.jti && user.token && user.token !== token) return null;
     return user;
   } catch {
     return null;
@@ -1221,18 +1396,22 @@ async function bootstrapStaff(store) {
     const password = String(process.env[passKey] || '');
     if (!username || !password) continue;
     if (await store.findUserByUsername(username)) continue;
-    await store.createUser({
-      id: 's_' + crypto.randomUUID(),
-      username,
-      name,
-      passwordHash: await bcrypt.hash(password, 10),
-      role,
-      isBN: false,
-      connectedTeacher: null,
-      teacherName: null,
-      createdAt: Date.now(),
-    });
-    console.log(`Akun ${role} bootstrap dibuat: ${username}`);
+    try {
+      await store.createUser({
+        id: 's_' + role,
+        username,
+        name,
+        passwordHash: await bcrypt.hash(password, 10),
+        role,
+        isBN: false,
+        connectedTeacher: null,
+        teacherName: null,
+        createdAt: Date.now(),
+      });
+      console.log(`Akun ${role} bootstrap dibuat: ${username}`);
+    } catch (err) {
+      if (!(await store.findUserByUsername(username))) throw err;
+    }
   }
 }
 
@@ -1325,6 +1504,9 @@ app.post('/api/logout', async (req, res) => {
   try {
     const me = await authUser(store, req);
     if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    const token = String(req.headers.authorization || '').slice(7);
+    const payload = jwt.decode(token);
+    if (payload?.jti) await store.revokeToken(payload.jti, me.id, Number(payload.exp || 0) * 1000);
     await store.updateUserToken(me.id, null);
     return res.json({ success: true });
   } catch (err) {
@@ -1361,6 +1543,9 @@ app.post('/api/register', async (req, res) => {
     }
     if (await store.findUserByUsername(username)) {
       return res.status(400).json({ error: 'Username sudah dipakai.' });
+    }
+    if (email && email !== username && await store.findUserByUsername(email)) {
+      return res.status(400).json({ error: 'Email sudah dipakai.' });
     }
 
     let isBN = false, connectedTeacher = null, teacherName = null;
@@ -1439,6 +1624,18 @@ app.get('/api/users', async (req, res) => {
   }
 });
 
+// Validasi sesi saat frontend dimuat (tanpa memicu peringatan logout)
+app.get('/api/me', async (req, res) => {
+  try {
+    const me = await authUser(store, req);
+    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    return res.json(publicUser(me));
+  } catch (err) {
+    console.error('Gagal memuat profil:', err);
+    return res.status(500).json({ error: 'Server gagal memuat profil.' });
+  }
+});
+
 // Pengguna mengubah akunnya sendiri
 app.put('/api/me', async (req, res) => {
   try {
@@ -1470,9 +1667,13 @@ app.put('/api/me', async (req, res) => {
     const fields = {};
     if (name !== null) fields.name = name;
     if (username !== null) fields.username = username;
-    if (password !== null) fields.passwordHash = await bcrypt.hash(password, 10);
+    if (password !== null) {
+      fields.passwordHash = await bcrypt.hash(password, 10);
+      fields.tokenVersion = (Number(me.tokenVersion) || 0) + 1;
+    }
     if (avatar !== undefined) fields.avatar = avatar;
     await store.updateUser(me.id, fields);
+    if (password !== null) await store.updateUserToken(me.id, null);
 
     const updated = await store.findUserById(me.id);
     return res.json(publicUser(updated));
@@ -1520,9 +1721,13 @@ app.put('/api/users/:id', async (req, res) => {
     const fields = {};
     if (name !== null) fields.name = name;
     if (username !== null) fields.username = username;
-    if (password !== null) fields.passwordHash = await bcrypt.hash(password, 10);
+    if (password !== null) {
+      fields.passwordHash = await bcrypt.hash(password, 10);
+      fields.tokenVersion = (Number(target.tokenVersion) || 0) + 1;
+    }
     if (avatar !== undefined) fields.avatar = avatar;
     await store.updateUser(target.id, fields);
+    if (password !== null) await store.updateUserToken(target.id, null);
 
     const updated = await store.findUserById(target.id);
     return res.json(publicUser(updated));
@@ -1655,7 +1860,7 @@ app.post('/api/friends/:id/accept', async (req, res) => {
   }
 });
 
-async function removeFriendship(req, res) {
+async function removeFriendship(req, res, requireReceiver = false) {
   const me = await authUser(store, req);
   if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
   const friendship = await store.findFriendshipById(req.params.id);
@@ -1663,12 +1868,15 @@ async function removeFriendship(req, res) {
   if (friendship.requesterId !== me.id && friendship.receiverId !== me.id) {
     return res.status(403).json({ error: 'Kamu tidak bisa mengubah permintaan ini.' });
   }
+  if (requireReceiver && friendship.receiverId !== me.id) {
+    return res.status(403).json({ error: 'Hanya penerima yang bisa menolak permintaan ini.' });
+  }
   await store.deleteFriendship(friendship.id);
   return res.json({ success: true });
 }
 
 app.post('/api/friends/:id/reject', async (req, res) => {
-  try { return await removeFriendship(req, res); }
+  try { return await removeFriendship(req, res, true); }
   catch (err) {
     console.error('Gagal menolak teman:', err);
     return res.status(500).json({ error: 'Server gagal menolak permintaan teman.' });
@@ -2265,7 +2473,8 @@ app.post('/api/asisten-kosakata', async (req, res) => {
       console.warn('Beralih ke Groq sebagai cadangan...');
       return handleGroqChat(req, res, { skipRateLimit: true });
     }
-    const status = Number(err?.status) || 500;
+    const rawStatus = Number(err?.status) || 500;
+    const status = rawStatus === 401 || rawStatus === 403 ? 502 : rawStatus;
     return res.status(status >= 400 && status < 600 ? status : 500).json({ error: 'Gagal menghubungi AI. Coba lagi sebentar.' });
   }
 });
@@ -2275,7 +2484,7 @@ app.get('/api/chat/history', async (req, res) => {
   try {
     const me = await authUser(store, req);
     if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
-    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+    const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 100, 1), 500);
     const items = await store.listChatMessages(me.id, limit);
     return res.json(items);
   } catch (err) {

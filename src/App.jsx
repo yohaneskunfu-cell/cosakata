@@ -15,7 +15,7 @@ import { transportasiData } from "./data/transportasi";
 import { rumahData } from "./data/rumah";
 import { jurusanVocab } from "./data/jurusan";
 import { tambahanData } from "./data/tambahan";
-import { API_BASE, LS, api, stripSecret } from './services/api';
+import { API_BASE, LS, api, isJwtExpired, stripSecret } from './services/api';
 import { focusRing as appFocusRing, getFieldClass, getTheme } from './theme/theme';
 import { EmptyText as BaseEmptyText, IconTile as BaseIconTile, Logo as BaseLogo } from './components/UiPrimitives';
 import BottomNav from './components/BottomNav';
@@ -155,7 +155,12 @@ export default function App() {
   const [isDarkMode, setIsDarkMode] = useState(() => LS.get('kosakata_dark_mode', false));
 
   /* ---------------- SESI ---------------- */
-  const [session, setSession] = useState(() => LS.get('kosakata_session', null)); // { user, jwt }
+  // Sesi tidak dipakai sebelum tervalidasi, sehingga tidak ada request terlindungi
+  // yang terkirim sebelum pengguna benar-benar masuk.
+  const [session, setSession] = useState(null); // { user, jwt }
+  const [authChecking, setAuthChecking] = useState(true);
+  const sessionRef = useRef(null);
+  const loggingOutRef = useRef(false);
   const user = session?.user || null;
   const isAdmin = user?.role === 'admin';
   const isTeacher = user?.role === 'guru';
@@ -194,11 +199,7 @@ export default function App() {
   });
 
   /* ---------------- UI ---------------- */
-  const [screen, setScreen] = useState(() => {
-    const s = LS.get('kosakata_session', null);
-    if (!s) return 'auth';
-    return s.user.role === 'siswa' ? 'home' : 'admin_dashboard';
-  });
+  const [screen, setScreen] = useState('auth');
   const [activeCategoryKey, setActiveCategoryKey] = useState(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
@@ -216,9 +217,7 @@ export default function App() {
   const [newEnWord, setNewEnWord] = useState('');
   const [newIdWord, setNewIdWord] = useState('');
 
-  // Guru: pengumuman, soal, token
-  const [annTitle, setAnnTitle] = useState('');
-  const [annBody, setAnnBody] = useState('');
+  // Guru: soal, token
   const [contentTarget, setContentTarget] = useState('siswa-bn');
   const [quizTitleInput, setQuizTitleInput] = useState('');
   const [draftQuestions, setDraftQuestions] = useState([]);
@@ -302,6 +301,9 @@ export default function App() {
 
   useEffect(() => { LS.set('kosakata_dark_mode', isDarkMode); }, [isDarkMode]);
 
+  // Kembali ke atas setiap pindah layar agar konten baru langsung terlihat.
+  useEffect(() => { window.scrollTo({ top: 0, behavior: 'smooth' }); }, [screen]);
+
   // Bersihkan sekali: akun lama yang hanya tersimpan di perangkat ini (bukan di
   // database) dihapus. Akun resmi sekarang hanya admin, guru1, guru2, dan
   // siswa yang terdaftar lewat server.
@@ -339,27 +341,76 @@ export default function App() {
   }, [user?.id]);
   const closeChat = useCallback(() => setIsChatOpen(false), []);
 
+  const clearSession = useCallback((message = '') => {
+    LS.del('kosakata_session');
+    sessionRef.current = null;
+    setSession(null);
+    setScreen('auth');
+    setAuthMode('login');
+    setAuthErr(message);
+    setContacts([]);
+    setDmMessages([]);
+    setDmError('');
+    setDmInput('');
+    setActiveContactId(null);
+    setServerUsers(null);
+    setFriendUsername('');
+    setFriendQuery('');
+    setStudyFriend(null);
+    setIsChatOpen(false);
+  }, []);
+
+  useEffect(() => { sessionRef.current = session; }, [session]);
+
+  // Pulihkan sesi tersimpan dengan memvalidasi token ke server lebih dulu.
+  // Token mati/tercabut dibersihkan diam-diam: tidak ada request terlindungi
+  // yang dipicu dan tidak ada pesan "sesi berakhir" pada pengguna yang belum masuk.
   useEffect(() => {
-    const onUnauthorized = () => {
-      LS.del('kosakata_session');
-      setSession(null);
-      setScreen('auth');
-      setAuthMode('login');
-      setAuthErr('Sesi berakhir. Silakan masuk lagi.');
-      setContacts([]);
-      setDmMessages([]);
-      setDmError('');
-      setDmInput('');
-      setActiveContactId(null);
-      setServerUsers(null);
-      setFriendUsername('');
-      setFriendQuery('');
-      setStudyFriend(null);
-      setIsChatOpen(false);
+    let cancelled = false;
+    const stored = LS.get('kosakata_session', null);
+    const finish = () => { if (!cancelled) setAuthChecking(false); };
+    const restore = (value) => {
+      if (cancelled) return;
+      sessionRef.current = value;
+      setSession(value);
+      setScreen(value.user.role === 'siswa' ? 'home' : 'admin_dashboard');
+      setAnnSeen(LS.get('kosakata_ann_seen_' + value.user.id, 0));
+    };
+
+    if (!stored?.user?.id || !stored.jwt || isJwtExpired(stored.jwt)) {
+      clearSession('');
+      finish();
+      return () => { cancelled = true; };
+    }
+
+    (async () => {
+      const r = await api('/api/me', { jwt: stored.jwt, suppressUnauthorized: true });
+      if (cancelled) return;
+      if (r?.ok && r.data?.id) {
+        restore({ user: stripSecret(r.data), jwt: stored.jwt });
+      } else if (!r || (r.status && r.status !== 0 && r.status !== 500)) {
+        clearSession('');
+      } else {
+        // Jaringan putus atau server bermasalah: pertahankan data cache offline.
+        restore(stored);
+      }
+      finish();
+    })();
+
+    return () => { cancelled = true; };
+  }, [clearSession]);
+
+  useEffect(() => {
+    const onUnauthorized = (event) => {
+      if (loggingOutRef.current) return;
+      const active = sessionRef.current;
+      const detailJwt = event?.detail?.jwt;
+      if (!active || (detailJwt && active.jwt !== detailJwt)) return;
+      clearSession('Sesi berakhir. Silakan masuk lagi.');
     };
     window.addEventListener('kosakata:unauthorized', onUnauthorized);
     return () => window.removeEventListener('kosakata:unauthorized', onUnauthorized);
-  }, []);
+  }, [clearSession]);
 
   // Ambil akun dari database server untuk halaman pemantauan
   useEffect(() => {
@@ -494,7 +545,7 @@ export default function App() {
   }, [contacts, activeContactId, session?.jwt]);
 
   useEffect(() => {
-    if (!session || screen !== 'messages' || !activeContactId) return;
+    if (!session || !['messages', 'staff_dm'].includes(screen) || !activeContactId) return;
     loadThread(activeContactId);
     if (!session.jwt) return;
     const i = setInterval(() => loadThread(activeContactId, true), 4000);
@@ -565,7 +616,6 @@ export default function App() {
       .map(r => r.quizId ? `id:${r.quizId}` : `title:${r.title}`)
   );
   const isQuizDone = (quiz) => doneQuizKeys.has(`id:${quiz.id}`) || doneQuizKeys.has(`title:Soal Guru: ${quiz.title}`);
-  const staffAnnouncements = announcements.filter(a => isStaff || a.authorId === user?.id);
   const staffQuizzes = customQuizzes.filter(q => isStaff || q.authorId === user?.id);
   const unreadCount = myAnnouncements.filter(a => (a.ts || 0) > annSeen).length;
   const dmUnread = contacts.reduce((sum, c) => sum + (Number(c.unreadCount) || 0), 0);
@@ -638,7 +688,9 @@ export default function App() {
     const safe = stripSecret(rawUser);
     const s = { user: safe, jwt };
     LS.set('kosakata_session', s);
+    sessionRef.current = s;
     setSession(s);
+    setAuthChecking(false);
     setAnnSeen(LS.get('kosakata_ann_seen_' + safe.id, 0));
     setScreen(safe.role === 'siswa' ? 'home' : 'admin_dashboard');
     return safe;
@@ -711,25 +763,18 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await logActivity('Keluar dari akun', user, 'logout');
-    if (session?.jwt) await api('/api/logout', { method: 'POST', jwt: session.jwt });
-    LS.del('kosakata_session');
-    setSession(null);
-    setScreen('auth');
-    setAuthMode('login');
-    setAuthErr('');
+    loggingOutRef.current = true;
+    try {
+      await logActivity('Keluar dari akun', user, 'logout');
+      if (session?.jwt) {
+        await api('/api/logout', { method: 'POST', jwt: session.jwt, suppressUnauthorized: true });
+      }
+    } finally {
+      clearSession('');
+      loggingOutRef.current = false;
+    }
     setIsSidebarOpen(false);
-    setIsChatOpen(false);
-    setContacts([]);
-    setActiveContactId(null);
-    setDmMessages([]);
-    setDmError('');
-    setDmInput('');
     setContactQuery('');
-    setServerUsers(null);
-    setFriendUsername('');
-    setFriendQuery('');
-    setStudyFriend(null);
     setAccountFilter('all');
     setAccountQuery('');
     setLogFilter('all');
@@ -910,43 +955,7 @@ export default function App() {
     logActivity('Menghapus kosakata');
   };
 
-  /* ---------------- PENGUMUMAN (GURU/ADMIN) ---------------- */
-  const handlePostAnnouncement = (e) => {
-    e.preventDefault();
-    if (!annTitle.trim() || !annBody.trim()) return;
-    const item = {
-      id: Date.now(), title: annTitle.trim(), body: annBody.trim(),
-      author: user.name, authorId: user.id, authorRole: user.role,
-      targets: contentTarget,
-      time: nowText(), ts: Date.now(),
-    };
-    setAnnouncements(prev => {
-      const updated = [item, ...prev];
-      LS.set('kosakata_announcements', updated);
-      return updated;
-    });
-    const body = { type: 'announcement', ...item };
-    api('/api/save-data', { method: 'POST', body, jwt: session.jwt }).then(r => {
-      if (r?.status === 0) addPendingWrite('/api/save-data', body, 'kosakata_announcements', item);
-    });
-    logActivity(`Membuat pengumuman: ${item.title}`);
-    setAnnTitle('');
-    setAnnBody('');
-  };
-
-  const handleDeleteAnnouncement = async (id) => {
-    if (session?.jwt) {
-      const r = await api('/api/announcements/' + id, { method: 'DELETE', jwt: session.jwt });
-      if (r?.status && !r.ok) return alert(r.data?.error || 'Gagal menghapus pengumuman.');
-    }
-    setAnnouncements(prev => {
-      const updated = prev.filter(a => a.id !== id);
-      LS.set('kosakata_announcements', updated);
-      return updated;
-    });
-    logActivity('Menghapus pengumuman');
-  };
-
+  /* ---------------- PENGUMUMAN ---------------- */
   const markAnnRead = () => {
     const now = Date.now();
     setAnnSeen(now);
@@ -955,7 +964,7 @@ export default function App() {
 
   const openDM = async (contactId) => {
     setActiveContactId(contactId);
-    setScreen('messages');
+    setScreen(isStaff ? 'staff_dm' : 'messages');
     setIsSidebarOpen(false);
     await Promise.all([loadThread(contactId), markThreadRead(contactId)]);
   };
@@ -1104,6 +1113,16 @@ export default function App() {
   /* ================================================================ */
   /*  LOGIN / DAFTAR (wajib sebelum masuk aplikasi)                     */
   /* ================================================================ */
+  if (!session && authChecking) {
+    return (
+      <div className={`min-h-screen ${theme.shell} font-sans flex items-center justify-center`}>
+        <div className={`flex items-center gap-3 text-sm ${theme.subText}`} role="status">
+          <Loader2 className="w-5 h-5 animate-spin" /> Memuat sesi...
+        </div>
+      </div>
+    );
+  }
+
   if (!session) {
     return (
       <div className={`min-h-screen transition-colors duration-300 ${theme.shell} font-sans flex items-center justify-center p-4 sm:p-6 relative overflow-hidden`}>
@@ -1173,7 +1192,12 @@ export default function App() {
               </div>
               <div>
                 <label htmlFor="register-password" className={`block text-xs font-medium ${theme.subText} mb-2`}>Password (minimal 6 karakter)</label>
-                <input id="register-password" type={showPass ? 'text' : 'password'} autoComplete="new-password" value={regForm.password} onChange={(e) => setRegForm({ ...regForm, password: e.target.value })} className={fieldCls} placeholder="Password" />
+                <div className="relative">
+                  <input id="register-password" type={showPass ? 'text' : 'password'} autoComplete="new-password" value={regForm.password} onChange={(e) => setRegForm({ ...regForm, password: e.target.value })} className={`${fieldCls} pr-11`} placeholder="Password" />
+                  <button type="button" onClick={() => setShowPass(!showPass)} className={`absolute inset-y-0 right-0 pr-4 flex items-center ${theme.subText}`} aria-label={showPass ? 'Sembunyikan password' : 'Tampilkan password'}>
+                    {showPass ? <EyeOff className="w-4 h-4" strokeWidth={1.5} /> : <Eye className="w-4 h-4" strokeWidth={1.5} />}
+                  </button>
+                </div>
               </div>
               <div>
                 <label htmlFor="register-token" className={`block text-xs font-medium ${theme.subText} mb-2`}>Token dari guru (opsional)</label>
@@ -1206,27 +1230,29 @@ export default function App() {
     setScreen(s);
     setIsSidebarOpen(false);
   };
-  const pageTitleMap = {
-    admin_dashboard: isAdmin ? 'Dashboard Administrator' : 'Dashboard Guru',
-    admin_accounts: 'Pantau Akun',
-    staff_login: 'Pantau Login',
-    staff_token: 'Token Siswa BN',
-    staff_soal: 'Buat Soal',
-    staff_pengumuman: 'Pengumuman',
-    announcements: 'Pengumuman',
-    tasks: 'Tugas',
-    home: 'Beranda',
-    messages: isStaff ? 'Channel Pengumuman' : 'Pesan Pribadi',
-    channel: 'Channel Pengumuman',
-    friends: 'Teman',
-    listening: 'Listen & Talk',
-    features: 'Fitur',
-    profile: 'Pengaturan Akun',
-    jurusan_menu: 'Pilih Jurusan SMK',
-    category_detail: 'Daftar Kosakata',
-    numbers: 'Modul Angka',
-    quiz: 'Kuis',
+  const pageMetaMap = {
+    admin_dashboard: { title: isAdmin ? 'Dashboard Administrator' : 'Dashboard Guru', subtitle: 'Pantau nilai, aktivitas, dan progres siswa.' },
+    admin_accounts: { title: 'Pantau Akun', subtitle: 'Daftar akun siswa yang terdaftar di server.' },
+    staff_login: { title: 'Pantau Login', subtitle: 'Riwayat masuk dan aktivitas pengguna.' },
+    staff_token: { title: 'Token Siswa BN', subtitle: 'Buat token sekali pakai untuk menghubungkan siswa dengan guru.' },
+    staff_soal: { title: 'Buat Soal', subtitle: 'Susun kuis lalu bagikan ke siswa.' },
+    staff_dm: { title: 'Pesan Pribadi', subtitle: 'Balas pesan siswa secara langsung.' },
+    messages: isStaff
+      ? { title: 'Channel Pengumuman', subtitle: 'Kirim pengumuman untuk siswa di sini.' }
+      : { title: 'Pesan Pribadi', subtitle: 'Chat pribadi dengan guru, admin, atau teman.' },
+    channel: { title: 'Channel Pengumuman', subtitle: 'Informasi terbaru dari admin dan guru.' },
+    tasks: { title: 'Tugas', subtitle: 'Kerjakan soal dari guru, nilaimu tercatat otomatis.' },
+    home: { title: 'Beranda', subtitle: 'Ringkasan belajar dan semua modul kosakata.' },
+    friends: { title: 'Teman', subtitle: 'Cari teman, chat, lalu belajar bersama.' },
+    listening: { title: 'Listen & Talk', subtitle: 'Latih kemampuan mendengar dan berbicara.' },
+    features: { title: 'Fitur Belajar', subtitle: 'Semua modul dan latihan dalam satu tempat.' },
+    profile: { title: 'Pengaturan Akun', subtitle: 'Ubah nama, username, password, dan foto profil.' },
+    jurusan_menu: { title: 'Kosakata Jurusan SMK', subtitle: 'Pilih jurusan untuk mempelajari kosakata kejuruan.' },
+    category_detail: { title: categories[activeCategoryKey]?.name || 'Daftar Kosakata', subtitle: 'Ketuk kata untuk mendengar pelafalannya.' },
+    numbers: { title: 'Modul Angka', subtitle: 'Angka 1-100 dalam bahasa Inggris.' },
+    quiz: { title: 'Kuis', subtitle: 'Pilih jawaban yang benar untuk setiap soal.' },
   };
+  const pageMeta = pageMetaMap[screen] || { title: 'Kosakata Yuk', subtitle: 'Belajar bahasa Inggris jadi ringan.' };
 
   const filteredLogs = visibleLogs.filter(l => logFilter === 'all' || l.kind === logFilter);
   const loginCountToday = visibleLogs.filter(l => l.kind === 'login' && l.ts && new Date(l.ts).toDateString() === new Date().toDateString()).length;
@@ -1511,8 +1537,8 @@ export default function App() {
   const mobileNavItems = isStaff ? [
     { id: 'messages', label: 'Channel', Icon: Megaphone, active: screen === 'messages' },
     { id: 'admin_dashboard', label: 'Nilai', Icon: Activity, active: screen === 'admin_dashboard' },
-    { id: 'admin_accounts', label: 'Akun', Icon: Users, active: screen === 'admin_accounts' },
     { id: 'staff_soal', label: 'Soal', Icon: ClipboardList, active: screen === 'staff_soal' },
+    { id: 'staff_dm', label: 'Pesan', Icon: MessageSquare, active: screen === 'staff_dm', badge: dmUnread },
     { id: 'profile', label: 'Profil', Icon: User, active: screen === 'profile' },
   ] : [
     // Empat tab utama saja. Channel, Tugas, Listen & Talk, dan Fitur tetap ada
@@ -1532,11 +1558,11 @@ export default function App() {
     setIsSidebarOpen(false);
     setIsChatOpen(false);
     if (['messages', 'channel', 'friends', 'home', 'tasks', 'listening', 'features', 'profile',
-      'admin_dashboard', 'admin_accounts', 'staff_soal'].includes(id)) return goto(id);
+      'admin_dashboard', 'admin_accounts', 'staff_soal', 'staff_dm'].includes(id)) return goto(id);
   };
 
   return (
-    <div className={`min-h-screen transition-colors duration-300 ${theme.shell} font-sans ${isStaff ? 'pb-12' : 'pb-24 md:pb-12'} flex relative overflow-x-hidden`}>
+    <div className={`min-h-screen transition-colors duration-300 ${theme.shell} font-sans pb-24 md:pb-12 flex relative overflow-x-hidden`}>
       {isSidebarOpen && <div onClick={() => setIsSidebarOpen(false)} className="fixed inset-0 bg-black/35 z-40 backdrop-blur-sm md:hidden anim-fade-in" />}
 
       {/* ---------- Sidebar ---------- */}
@@ -1576,6 +1602,10 @@ export default function App() {
                 <button onClick={() => goto('admin_dashboard')} className={navBtn(screen === 'admin_dashboard')}><Activity className="w-4 h-4" strokeWidth={1.5} /> Pantau nilai</button>
                 <button onClick={() => goto('admin_accounts')} className={navBtn(screen === 'admin_accounts')}><Users className="w-4 h-4" strokeWidth={1.5} /> Pantau akun</button>
                 <button onClick={() => goto('messages')} className={navBtn(screen === 'messages')}><Megaphone className="w-4 h-4" strokeWidth={1.5} /> Channel Pengumuman</button>
+                <button onClick={() => goto('staff_dm')} className={`${navBtn(screen === 'staff_dm')} justify-between`}>
+                  <span className="flex items-center gap-3"><MessageSquare className="w-4 h-4" strokeWidth={1.5} /> Pesan pribadi</span>
+                  {dmUnread > 0 && <span className="min-w-5 h-5 px-1.5 rounded-full bg-[#4f7265] text-white text-[10px] font-bold flex items-center justify-center">{dmUnread}</span>}
+                </button>
                 {isAdmin && <button onClick={() => goto('staff_login')} className={navBtn(screen === 'staff_login')}><Smartphone className="w-4 h-4" strokeWidth={1.5} /> Pantau login</button>}
                 <button onClick={() => goto('staff_token')} className={navBtn(screen === 'staff_token')}><Key className="w-4 h-4" strokeWidth={1.5} /> Token siswa BN</button>
                 <button onClick={() => goto('staff_soal')} className={navBtn(screen === 'staff_soal')}><ClipboardList className="w-4 h-4" strokeWidth={1.5} /> Buat soal</button>
@@ -1614,12 +1644,14 @@ export default function App() {
 
           <div className="space-y-1">
             <span className={`px-3 text-xs font-medium ${theme.subText} block mb-2`}>Tampilan</span>
-            <button onClick={() => setIsDarkMode(!isDarkMode)} className={`${navBtn(false)} justify-between`}>
+            <button onClick={() => setIsDarkMode(!isDarkMode)} aria-pressed={isDarkMode} className={`${navBtn(false)} justify-between`}>
               <div className="flex items-center gap-3">
                 {isDarkMode ? <Sun className="w-4 h-4" strokeWidth={1.5} /> : <Moon className="w-4 h-4" strokeWidth={1.5} />}
                 <span>Mode gelap</span>
               </div>
-              <span className={`text-xs px-2 py-0.5 rounded-md ${theme.chip}`}>{isDarkMode ? 'Aktif' : 'Mati'}</span>
+              <span aria-hidden="true" className={`relative w-9 h-5 rounded-full transition-colors ${isDarkMode ? 'bg-[#4f7265]' : 'bg-[#cfdcd5]'}`}>
+                <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${isDarkMode ? 'left-[1.15rem]' : 'left-0.5'}`} />
+              </span>
             </button>
           </div>
         </div>
@@ -1637,8 +1669,9 @@ export default function App() {
           <div className="flex items-center gap-3 min-w-0">
             <button onClick={() => setIsSidebarOpen(true)} className={`p-2.5 rounded-xl border md:hidden ${theme.btnSecondary} ${focusRing}`} aria-label="Buka menu"><Menu className="w-4 h-4" strokeWidth={1.6} /></button>
             <div className="min-w-0">
-              <p className={`text-[11px] font-medium uppercase tracking-[0.16em] ${theme.subText}`}>Kosakata Yuk</p>
-              <span className={`text-sm sm:text-base font-semibold ${theme.titleText} truncate block`}>{pageTitleMap[screen]}</span>
+              <p className={`hidden sm:block text-[10px] font-semibold uppercase tracking-[0.18em] ${theme.accentText}`}>Kosakata Yuk</p>
+              <h1 className={`text-sm sm:text-base font-bold ${theme.titleText} truncate leading-tight`}>{pageMeta.title}</h1>
+              <p className={`text-[10px] sm:text-[11px] ${theme.subText} truncate leading-tight`}>{pageMeta.subtitle}</p>
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -1702,7 +1735,7 @@ export default function App() {
                       {dmUnread > 0 && <p className={`text-xs mt-1 font-semibold ${theme.accentText}`}>{dmUnread} pesan belum dibaca</p>}
                     </div>
                   </div>
-                  <button onClick={() => goto('messages')} className={`px-5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2 transition shrink-0 ${theme.btnPrimary} ${focusRing}`}>
+                  <button onClick={() => goto('staff_dm')} className={`px-5 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2 transition shrink-0 ${theme.btnPrimary} ${focusRing}`}>
                     <MessageSquare className="w-4 h-4" strokeWidth={1.75} /> Buka chat
                   </button>
                 </div>
@@ -2062,70 +2095,7 @@ export default function App() {
             </div>
           )}
 
-          {/* ===== STAFF: PENGUMUMAN ===== */}
-          {isStaff && screen === 'staff_pengumuman' && (
-            <div className="space-y-6">
-              <div className={`${theme.cardStatic} p-6 border rounded-2xl flex items-start gap-4`}>
-                <IconTile Icon={Megaphone} size="lg" />
-                <div>
-                  <h2 className={`text-xl font-semibold tracking-tight ${theme.titleText}`}>Pengumuman untuk siswa</h2>
-                  <p className={`text-sm ${theme.subText} mt-1`}>
-                    Pilih penerima pengumuman: semua siswa atau hanya siswa BN yang terhubung dengan guru.
-                  </p>
-                </div>
-              </div>
-
-              <form onSubmit={handlePostAnnouncement} className={`${theme.cardStatic} border rounded-2xl p-5 space-y-3`}>
-                <div>
-                  <label htmlFor="announcement-target" className={`block text-xs font-medium ${theme.subText} mb-2`}>Penerima pengumuman</label>
-                  <select id="announcement-target" value={contentTarget} onChange={(e) => setContentTarget(e.target.value)} className={fieldCls}>
-                    <option value="siswa-bn">Siswa BN yang terhubung denganku</option>
-                    <option value="all">Semua siswa</option>
-                  </select>
-                </div>
-                <input type="text" placeholder="Judul pengumuman" value={annTitle} onChange={(e) => setAnnTitle(e.target.value)} className={fieldCls} required />
-                <textarea rows={4} placeholder="Isi pengumuman" value={annBody} onChange={(e) => setAnnBody(e.target.value)} className={`${fieldCls} resize-none`} required />
-                <button type="submit" className={`px-6 py-3 ${theme.btnPrimary} font-medium rounded-full text-sm flex items-center gap-2 transition ${focusRing}`}>
-                  <Send className="w-4 h-4" strokeWidth={1.75} /> Kirim pengumuman
-                </button>
-              </form>
-
-              <div className={`${theme.cardStatic} border rounded-2xl overflow-hidden`}>
-                <div className={`p-4 border-b ${theme.line} flex justify-between items-center`}>
-                  <h3 className={`font-semibold text-sm ${theme.titleText}`}>Pengumuman terkirim</h3>
-                  <span className={`text-xs ${theme.subText}`}>{staffAnnouncements.length} pengumuman</span>
-                </div>
-                <div className={`divide-y ${theme.divider}`}>
-                  {staffAnnouncements.length === 0 ? <EmptyText>Belum ada pengumuman.</EmptyText> : staffAnnouncements.map((a) => (
-                    <div key={a.id} className={`p-4 flex items-start justify-between gap-3 ${theme.hoverRow}`}>
-                      <div className="min-w-0">
-                        <h4 className={`text-sm font-semibold ${theme.titleText}`}>{a.title}</h4>
-                        <p className={`text-sm ${theme.subText} mt-1 whitespace-pre-line`}>{a.body}</p>
-                        <span className={`text-xs ${theme.subText} mt-2 block`}>{a.author} · {a.time}</span>
-                      </div>
-                      <button onClick={() => handleDeleteAnnouncement(a.id)} className={`${theme.subText} p-1.5 shrink-0`} title="Hapus"><Trash2 className="w-4 h-4" strokeWidth={1.5} /></button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ===== SISWA: PENGUMUMAN ===== */}
-          {!isStaff && screen === 'announcements' && (
-            <div className="space-y-4">
-              {myAnnouncements.length === 0 ? (
-                <div className={`${theme.cardStatic} border rounded-2xl`}><EmptyText>Belum ada pengumuman untukmu.</EmptyText></div>
-              ) : myAnnouncements.map((a) => (
-                <div key={a.id} className={`${theme.cardStatic} border rounded-2xl p-5`}>
-                  <h4 className={`text-sm font-semibold ${theme.titleText}`}>{a.title}</h4>
-                  <p className={`text-sm ${theme.subText} mt-1 whitespace-pre-line`}>{a.body}</p>
-                  <span className={`text-xs ${theme.subText} mt-3 block`}>{a.author} · {a.ts ? fmtTime(a.ts) : a.time}</span>
-                </div>
-              ))}
-            </div>
-          )}
-
+          {/* ===== SISWA: TUGAS ===== */}
           {isStudent && screen === 'tasks' && (
             <div className="space-y-5 anim-fade-up">
               <div className={`${theme.cardStatic} border p-6 rounded-[24px]`}>
@@ -2197,10 +2167,8 @@ export default function App() {
               theme={theme}
               fieldCls={fieldCls}
               focusRing={focusRing}
-              user={user}
-              jwt={session?.jwt}
               channel={channel}
-              readOnly={screen === 'channel'}
+              isStaff={isStaff && screen === 'messages'}
             />
           )}
 
@@ -2256,8 +2224,10 @@ export default function App() {
             />
           )}
 
-          {screen === 'messages' && !isStaff && (() => {
-            const activeContact = contacts.find(c => c.id === activeContactId) || null;
+          {((screen === 'messages' && !isStaff) || (screen === 'staff_dm' && isStaff)) && (() => {
+            const activeContact = contacts.find(c => c.id === activeContactId)
+              || (Array.isArray(serverUsers) ? serverUsers.find(u => u.id === activeContactId) : null)
+              || null;
             return (
             <div className="space-y-5 anim-fade-up">
               <div className={`${theme.cardStatic} border p-5 sm:p-6 rounded-[24px] flex flex-col sm:flex-row sm:items-center justify-between gap-4`}>
@@ -2426,11 +2396,12 @@ export default function App() {
 
           {/* ===== HOME SISWA ===== */}
           {screen === 'home' && !isStaff && (() => {
-            const totalWords = Object.values(categories).reduce((a, c) => a + (c.words?.length || 0), 0);
-            const totalCats = Object.keys(categories).length;
             const hour = new Date().getHours();
             const greet = hour < 11 ? 'Selamat pagi' : hour < 15 ? 'Selamat siang' : hour < 18 ? 'Selamat sore' : 'Selamat malam';
             const categoryEntries = Object.entries(categories).filter(([key]) => !key.startsWith('jurusan_'));
+            const jurusanEntries = Object.entries(categories).filter(([key]) => key.startsWith('jurusan_'));
+            const totalWords = Object.values(categories).reduce((a, c) => a + (c.words?.length || 0), 0);
+            const totalCats = categoryEntries.length;
             const visibleCats = showAllCategories ? categoryEntries : categoryEntries.slice(0, 6);
             return (
             <div className="space-y-8 anim-fade-up">
@@ -2545,7 +2516,7 @@ export default function App() {
                     </div>
                     <div>
                       <h4 className={`font-semibold ${theme.titleText} text-sm`}>Kosakata Jurusan SMK</h4>
-                      <p className={`text-xs ${theme.subText} mt-1 leading-relaxed`}>DKV, RPL, TP, Kuliner, dan lainnya</p>
+                      <p className={`text-xs ${theme.subText} mt-1 leading-relaxed`}>{jurusanEntries.length} jurusan · DKV, RPL, TP, dan lainnya</p>
                     </div>
                     <div className={`flex items-center gap-1 text-xs font-semibold ${theme.accentText}`}>
                       <span>Pilih jurusan</span> <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-1 transition-transform" strokeWidth={1.75} />
@@ -2758,13 +2729,30 @@ export default function App() {
                       );
                     })}
                   </div>
-                  {quizState.answered && (
-                    <div className="pt-2 flex justify-end">
-                      <button onClick={nextQuestion} className={`px-6 py-3 ${theme.btnPrimary} font-medium rounded-full text-sm flex items-center gap-2 ${focusRing}`}>
-                        {quizState.idx + 1 >= quizState.questions.length ? 'Lihat hasil' : 'Soal berikutnya'} <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
-                      </button>
-                    </div>
-                  )}
+                  {quizState.answered && (() => {
+                    const correctAnswer = quizState.questions[quizState.idx].answer;
+                    const isCorrect = quizState.selectedOption === correctAnswer;
+                    return (
+                      <div className="space-y-4">
+                        <div role="status" className={`flex items-start gap-2.5 p-3.5 rounded-2xl border text-sm ${isCorrect ? theme.chip : theme.badBox}`}>
+                          {isCorrect
+                            ? <CheckCircle2 className={`w-4 h-4 mt-0.5 shrink-0 ${theme.good}`} strokeWidth={1.9} />
+                            : <XCircle className={`w-4 h-4 mt-0.5 shrink-0 ${theme.bad}`} strokeWidth={1.9} />}
+                          <div>
+                            <p className="font-semibold">{isCorrect ? 'Jawaban benar!' : 'Belum tepat.'}</p>
+                            <p className={`text-xs mt-0.5 ${isCorrect ? theme.subText : ''}`}>
+                              {isCorrect ? 'Lanjut ke soal berikutnya.' : <>Jawaban yang benar: <strong>{correctAnswer}</strong></>}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex justify-end">
+                          <button onClick={nextQuestion} className={`px-6 py-3 ${theme.btnPrimary} font-medium rounded-full text-sm flex items-center gap-2 ${focusRing}`}>
+                            {quizState.idx + 1 >= quizState.questions.length ? 'Lihat hasil' : 'Soal berikutnya'} <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -2825,7 +2813,7 @@ export default function App() {
 
       <ChatAssistant key={user?.id || 'anon'} isOpen={isChatOpen} onClose={closeChat} user={user?.name || 'Siswa'} isDarkMode={isDarkMode} jwt={session?.jwt} categories={categories} />
 
-      <BottomNav items={mobileNavItems} onNavigate={handleMobileNav} />
+      <BottomNav items={mobileNavItems} onNavigate={handleMobileNav} theme={theme} />
     </div>
   );
 }
