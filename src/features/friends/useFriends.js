@@ -10,7 +10,7 @@ const emptyData = () => ({
   outgoing: [],
 });
 
-export function useFriends({ jwt, isStudent, onChanged }) {
+export function useFriends({ jwt, isStudent, enabled = true, onChanged }) {
   const [data, setData] = useState(emptyData);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -18,7 +18,7 @@ export function useFriends({ jwt, isStudent, onChanged }) {
   const busyRef = useRef(false);
 
   const reload = useCallback(async (silent = false) => {
-    if (!jwt || !isStudent) {
+    if (!jwt || !isStudent || !enabled) {
       setData(emptyData());
       return;
     }
@@ -31,7 +31,7 @@ export function useFriends({ jwt, isStudent, onChanged }) {
       setError(result.data?.error || 'Gagal memuat daftar teman.');
     }
     if (!silent) setLoading(false);
-  }, [jwt, isStudent]);
+  }, [jwt, isStudent, enabled]);
 
   useEffect(() => {
     reload();

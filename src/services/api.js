@@ -7,26 +7,44 @@ export const API_BASE = (() => {
   return '';
 })();
 
+const hashApiBase = (value) => {
+  let hash = 0;
+  for (let i = 0; i < value.length; i += 1) hash = ((hash * 31) + value.charCodeAt(i)) | 0;
+  return (hash >>> 0).toString(36);
+};
+const STORAGE_PREFIX = API_BASE ? `api_${hashApiBase(API_BASE)}:` : '';
+export const storageKey = (key) => STORAGE_PREFIX + key;
+export const storageKeyName = (key) => typeof key === 'string' && key.startsWith(STORAGE_PREFIX)
+  ? key.slice(STORAGE_PREFIX.length)
+  : null;
+
 export const LS = {
   get(key, fallback) {
     try {
-      const value = localStorage.getItem(key);
+      const value = localStorage.getItem(storageKey(key));
       return value ? JSON.parse(value) : fallback;
     } catch {
       return fallback;
     }
   },
   set(key, value) {
-    try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* ignore */ }
+    try { localStorage.setItem(storageKey(key), JSON.stringify(value)); } catch { /* ignore */ }
   },
   del(key) {
-    try { localStorage.removeItem(key); } catch { /* ignore */ }
+    try { localStorage.removeItem(storageKey(key)); } catch { /* ignore */ }
   },
 };
 
 export const apiUrl = (path) => API_BASE + path;
-const PUBLIC_API_PATHS = ['/api/login', '/api/register', '/api/chat', '/api/asisten-kosakata'];
+const PUBLIC_API_PATHS = ['/api/login', '/api/register'];
 const invalidatedJwts = new Set();
+const unauthorizedResult = () => ({ ok: false, status: 401, data: { error: 'Sesi berakhir. Silakan masuk lagi.', code: 'AUTH_REQUIRED' } });
+
+export const isAuthFailure = (result) => result?.status === 401;
+export const isRetryableStatus = (status) => status === 0 || status === 503 || (status >= 500 && status <= 599);
+export const clearInvalidatedJwt = (jwt) => {
+  if (jwt) invalidatedJwts.delete(jwt);
+};
 
 const getJwtPayload = (token) => {
   try {
@@ -48,25 +66,19 @@ export const isLegacyJwt = (token) => {
   return !payload || typeof payload.jti !== 'string' || typeof payload.ver !== 'number';
 };
 
-const isCurrentJwt = (token) => {
-  try { return LS.get('kosakata_session', null)?.jwt === token; } catch { return false; }
-};
-
 const dispatchUnauthorized = (jwt) => {
   if (!jwt) return;
   invalidatedJwts.add(jwt);
-  if (!isCurrentJwt(jwt)) return;
-  LS.del('kosakata_session');
   window.dispatchEvent(new CustomEvent('kosakata:unauthorized', { detail: { jwt } }));
 };
 
-export async function api(path, { method = 'GET', body, jwt, timeoutMs = 12000, suppressUnauthorized = false } = {}) {
+export async function api(path, { method = 'GET', body, jwt, timeoutMs = 12000, suppressUnauthorized = false, allowInvalidated = false } = {}) {
   const publicPath = PUBLIC_API_PATHS.includes(path.split('?')[0]);
   if (!jwt && !publicPath) return null;
-  if (jwt && invalidatedJwts.has(jwt)) return null;
+  if (jwt && !allowInvalidated && invalidatedJwts.has(jwt)) return unauthorizedResult();
   if (jwt && isJwtExpired(jwt)) {
     if (!suppressUnauthorized) dispatchUnauthorized(jwt);
-    return null;
+    return unauthorizedResult();
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

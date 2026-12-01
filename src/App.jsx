@@ -15,7 +15,7 @@ import { transportasiData } from "./data/transportasi";
 import { rumahData } from "./data/rumah";
 import { jurusanVocab } from "./data/jurusan";
 import { tambahanData } from "./data/tambahan";
-import { API_BASE, LS, api, isJwtExpired, isLegacyJwt, stripSecret } from './services/api';
+import { API_BASE, LS, api, clearInvalidatedJwt, isAuthFailure, isJwtExpired, isLegacyJwt, isRetryableStatus, storageKeyName, stripSecret } from './services/api';
 import { focusRing as appFocusRing, getFieldClass, getTheme } from './theme/theme';
 import { EmptyText as BaseEmptyText, IconTile as BaseIconTile, Logo as BaseLogo } from './components/UiPrimitives';
 import BottomNav from './components/BottomNav';
@@ -95,19 +95,19 @@ const clearPendingWrites = (key) => {
   LS.set(PENDING_WRITES_KEY, getPendingWrites().filter(p => p.key !== key));
 };
 const pendingId = (item) => String(item?.id ?? item?.code ?? '');
-const addPendingWrite = (path, body, key, items) => {
+const addPendingWrite = (path, body, key, items, method = 'POST') => {
   const list = getPendingWrites();
   const batch = Array.isArray(items) ? items : [items];
   if (!batch.length) return;
-  if (list.some(p => p.key === key && pendingId(p.items?.[0]) === pendingId(batch[0]))) return;
-  LS.set(PENDING_WRITES_KEY, [...list, { path, body, key, items: batch }].slice(-200));
+  if (list.some(p => p.key === key && (p.method || 'POST') === method && pendingId(p.items?.[0]) === pendingId(batch[0]))) return;
+  LS.set(PENDING_WRITES_KEY, [...list, { path, body, key, items: batch, method }].slice(-200));
 };
 const flushPendingWrites = async (jwt) => {
   const list = getPendingWrites();
   if (!jwt || list.length === 0) return;
   const remaining = [];
   for (const p of list) {
-    const r = await api(p.path, { method: 'POST', body: p.body, jwt });
+    const r = await api(p.path, { method: p.method || 'POST', body: p.body, jwt });
     if (!r?.ok) remaining.push(p);
   }
   LS.set(PENDING_WRITES_KEY, remaining);
@@ -230,6 +230,7 @@ export default function App() {
   const [tokenCount, setTokenCount] = useState(1);
   const [generatingTokens, setGeneratingTokens] = useState(false);
   const [copiedToken, setCopiedToken] = useState(null);
+  const [deletingTokenCode, setDeletingTokenCode] = useState(null);
 
   // Pantau login
   const [logFilter, setLogFilter] = useState('all');
@@ -281,7 +282,7 @@ export default function App() {
   const [studyFriend, setStudyFriend] = useState(null);
   const friendsChangedRef = useRef(() => {});
   const handleFriendsChanged = useCallback(() => friendsChangedRef.current(), []);
-  const friends = useFriends({ jwt: session?.jwt, isStudent, onChanged: handleFriendsChanged });
+  const friends = useFriends({ jwt: session?.jwt, isStudent, enabled: screen === 'friends', onChanged: handleFriendsChanged });
   const channel = useAdminChannel({
     jwt: session?.jwt,
     enabled: (isStaff && screen === 'messages') || (isStudent && screen === 'channel'),
@@ -363,6 +364,20 @@ export default function App() {
     setIsChatOpen(false);
   }, []);
 
+  const syncUsersFromServer = useCallback((items) => {
+    if (!Array.isArray(items)) return;
+    setUsers(prev => {
+      const passwords = new Map(prev.map(u => [String(u.id), u.password]));
+      const next = items.map(u => {
+        const safe = stripSecret(u);
+        const password = passwords.get(String(safe.id));
+        return password ? { ...safe, password } : safe;
+      });
+      LS.set('kosakata_users', next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => { sessionRef.current = session; }, [session]);
 
   // Pulihkan sesi tersimpan dengan memvalidasi token ke server lebih dulu.
@@ -391,7 +406,7 @@ export default function App() {
       if (cancelled) return;
       if (r?.ok && r.data?.id) {
         restore({ authSchema: SESSION_SCHEMA, user: stripSecret(r.data), jwt: stored.jwt });
-      } else if (!r || (r.status && r.status !== 0 && r.status !== 500)) {
+      } else if (!isRetryableStatus(r?.status) && r?.status) {
         clearSession('');
       } else {
         // Jaringan putus atau server bermasalah: pertahankan data cache offline.
@@ -404,11 +419,17 @@ export default function App() {
   }, [clearSession]);
 
   useEffect(() => {
-    const onUnauthorized = (event) => {
+    const onUnauthorized = async (event) => {
       if (loggingOutRef.current) return;
       const active = sessionRef.current;
       const detailJwt = event?.detail?.jwt;
       if (!active || (detailJwt && active.jwt !== detailJwt)) return;
+      const verified = await api('/api/me', { jwt: detailJwt, suppressUnauthorized: true, allowInvalidated: true });
+      if (sessionRef.current?.jwt !== detailJwt) return;
+      if (!isAuthFailure(verified)) {
+        clearInvalidatedJwt(detailJwt);
+        return;
+      }
       clearSession('Sesi berakhir. Silakan masuk lagi.');
     };
     window.addEventListener('kosakata:unauthorized', onUnauthorized);
@@ -426,6 +447,7 @@ export default function App() {
       if (r?.ok && Array.isArray(r.data)) {
         setServerUsers(r.data);
         LS.set('kosakata_server_users', r.data);
+        syncUsersFromServer(r.data);
       } else if (!r?.status) {
         const cached = LS.get('kosakata_server_users', null);
         if (Array.isArray(cached)) setServerUsers(cached);
@@ -438,27 +460,33 @@ export default function App() {
     load();
     const i = setInterval(load, 10000);
     return () => { cancelled = true; clearInterval(i); };
-  }, [isStaff, session, screen]);
+  }, [isStaff, session, screen, syncUsersFromServer]);
 
   /* ---------------- SINKRONISASI ---------------- */
   // Antar tab di perangkat yang sama
   useEffect(() => {
     const onStorage = (e) => {
+      const key = storageKeyName(e.key);
+      if (!key) return;
+      if (key === 'kosakata_session' && !e.newValue) {
+        clearSession('Sesi berakhir di tab lain. Silakan masuk lagi.');
+        return;
+      }
       if (!e.newValue) return;
       try {
         const v = JSON.parse(e.newValue);
-        if (e.key === 'kosakata_logs') setActivityLogs(v);
-        if (e.key === 'kosakata_reports') setStudentReports(v);
-        if (e.key === 'kosakata_announcements') setAnnouncements(v);
-        if (e.key === 'kosakata_custom_quizzes') setCustomQuizzes(v);
-        if (e.key === 'kosakata_tokens') setTokens(v);
-        if (e.key === 'kosakata_users') setUsers(v);
-        if (e.key === 'kosakata_dm') setLocalDmMessages(v);
+        if (key === 'kosakata_logs') setActivityLogs(v);
+        if (key === 'kosakata_reports') setStudentReports(v);
+        if (key === 'kosakata_announcements') setAnnouncements(v);
+        if (key === 'kosakata_custom_quizzes') setCustomQuizzes(v);
+        if (key === 'kosakata_tokens') setTokens(v);
+        if (key === 'kosakata_users') setUsers(v);
+        if (key === 'kosakata_dm') setLocalDmMessages(v);
       } catch { /* ignore malformed storage */ }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, []);
+  }, [clearSession]);
 
   const localContacts = () => [];
 
@@ -730,7 +758,11 @@ export default function App() {
     const username = regForm.username.trim();
     const tokenCode = regForm.token.trim().toUpperCase();
     if (!name || !username || !regForm.password) return setAuthErr('Lengkapi nama, username, dan password.');
+    if (name.length > 128 || username.length > 64) return setAuthErr('Nama maksimal 128 karakter dan username maksimal 64 karakter.');
+    if (!/^[A-Za-z0-9_.-]+$/.test(username)) return setAuthErr('Username hanya boleh huruf, angka, titik, underscore, dan tanda hubung (tanpa spasi).');
     if (regForm.password.length < 6) return setAuthErr('Password minimal 6 karakter.');
+    if (new TextEncoder().encode(regForm.password).length > 72) return setAuthErr('Password terlalu panjang (maksimal 72 bytes).');
+    if (users.some(u => String(u.username || '').toLowerCase() === username.toLowerCase())) return setAuthErr('Username sudah dipakai.');
     setBusy(true);
     const r = await api('/api/register', { method: 'POST', body: { name, username, password: regForm.password, token: tokenCode }, timeoutMs: 20000 });
     setBusy(false);
@@ -739,11 +771,15 @@ export default function App() {
     if (r?.status) {
       if (!r.ok) return setAuthErr(r.data?.error || 'Pendaftaran gagal.');
       safe = startSession(r.data.user, r.data.token);
+      setUsers(prev => {
+        const next = [...prev.filter(u => u.id !== safe.id), { ...safe, password: regForm.password }];
+        LS.set('kosakata_users', next);
+        return next;
+      });
       logActivity(safe.isBN ? `Daftar dengan token, terhubung ${safe.teacherName}` : 'Daftar tanpa token (mandiri)', safe, 'login', true, r.data.token);
     } else {
       if (API_BASE) return setAuthErr('Server tidak terjangkau. Coba lagi.');
       // Mode lokal: token hanya berlaku di perangkat ini. Aktifkan server agar benar-benar sekali pakai.
-      if (users.some(u => u.username === username)) return setAuthErr('Username sudah dipakai.');
       let isBNLocal = false, connectedTeacher = null, teacherName = null;
       if (tokenCode) {
         const idx = tokens.findIndex(t => t.code === tokenCode && !t.used);
@@ -823,6 +859,30 @@ export default function App() {
       setTimeout(() => setCopiedToken(null), 1500);
     } catch {
       alert('Gagal menyalin otomatis. Salin manual: ' + code);
+    }
+  };
+
+  const handleDeleteToken = async (t) => {
+    const code = String(t?.code || '').trim().toUpperCase();
+    if (!code || deletingTokenCode) return;
+    const note = t.used
+      ? `Token ${code} sudah dipakai oleh ${t.usedBy || 'siswa'}. Hapus dari daftar? Akun siswa tidak ikut terhapus.`
+      : `Hapus token ${code}? Token tidak bisa dipakai lagi untuk mendaftar.`;
+    if (!confirm(note)) return;
+    setDeletingTokenCode(code);
+    const path = '/api/tokens/' + encodeURIComponent(code);
+    try {
+      const r = session?.jwt ? await api(path, { method: 'DELETE', jwt: session.jwt }) : null;
+      if (r?.status && !r.ok) return alert(r.data?.error || 'Gagal menghapus token.');
+      setTokens(prev => {
+        const next = prev.filter(item => item.code !== code);
+        LS.set('kosakata_tokens', next);
+        return next;
+      });
+      if (!r?.status) addPendingWrite(path, {}, 'kosakata_token_deletes', [{ code }], 'DELETE');
+      logActivity(`Menghapus token ${code}`);
+    } finally {
+      setDeletingTokenCode(null);
     }
   };
 
@@ -1187,16 +1247,16 @@ export default function App() {
             <form onSubmit={handleRegisterSubmit} className="space-y-4">
               <div>
                 <label htmlFor="register-name" className={`block text-xs font-medium ${theme.subText} mb-2`}>Nama lengkap</label>
-                <input id="register-name" type="text" value={regForm.name} onChange={(e) => setRegForm({ ...regForm, name: e.target.value })} className={fieldCls} placeholder="Contoh: Budi Santoso" />
+                <input id="register-name" type="text" required maxLength={128} value={regForm.name} onChange={(e) => setRegForm({ ...regForm, name: e.target.value })} className={fieldCls} placeholder="Contoh: Budi Santoso" />
               </div>
               <div>
                 <label htmlFor="register-username" className={`block text-xs font-medium ${theme.subText} mb-2`}>Username</label>
-                <input id="register-username" type="text" autoComplete="username" value={regForm.username} onChange={(e) => setRegForm({ ...regForm, username: e.target.value })} className={fieldCls} placeholder="Tanpa spasi" />
+                <input id="register-username" type="text" autoComplete="username" required maxLength={64} pattern="[A-Za-z0-9_.-]+" value={regForm.username} onChange={(e) => setRegForm({ ...regForm, username: e.target.value })} className={fieldCls} placeholder="Tanpa spasi" />
               </div>
               <div>
                 <label htmlFor="register-password" className={`block text-xs font-medium ${theme.subText} mb-2`}>Password (minimal 6 karakter)</label>
                 <div className="relative">
-                  <input id="register-password" type={showPass ? 'text' : 'password'} autoComplete="new-password" value={regForm.password} onChange={(e) => setRegForm({ ...regForm, password: e.target.value })} className={`${fieldCls} pr-11`} placeholder="Password" />
+                  <input id="register-password" type={showPass ? 'text' : 'password'} autoComplete="new-password" required minLength={6} value={regForm.password} onChange={(e) => setRegForm({ ...regForm, password: e.target.value })} className={`${fieldCls} pr-11`} placeholder="Password" />
                   <button type="button" onClick={() => setShowPass(!showPass)} className={`absolute inset-y-0 right-0 pr-4 flex items-center ${theme.subText}`} aria-label={showPass ? 'Sembunyikan password' : 'Tampilkan password'}>
                     {showPass ? <EyeOff className="w-4 h-4" strokeWidth={1.5} /> : <Eye className="w-4 h-4" strokeWidth={1.5} />}
                   </button>
@@ -1348,7 +1408,12 @@ export default function App() {
       LS.set('kosakata_server_users', next);
       return next;
     });
-    setUsers(prev => prev.map(u => u.id === updated.id ? { ...u, ...stripSecret(updated), password: u.password } : u));
+    setUsers(prev => {
+      const base = Array.isArray(prev) ? prev : [];
+      const next = base.map(u => u.id === updated.id ? { ...u, ...stripSecret(updated), password: u.password } : u);
+      LS.set('kosakata_users', next);
+      return next;
+    });
     closeEditAccount();
   };
 
@@ -1434,6 +1499,11 @@ export default function App() {
       LS.set('kosakata_server_users', next);
       return next;
     });
+    setUsers(prev => {
+      const next = prev.map(u => u.id === safe.id ? { ...u, ...safe, password: u.password } : u);
+      LS.set('kosakata_users', next);
+      return next;
+    });
     setProfileForm(prev => ({ ...prev, avatar: safe.avatar || null }));
     setProfileSaved(true);
     setTimeout(() => setProfileSaved(false), 2500);
@@ -1509,6 +1579,13 @@ export default function App() {
       LS.set('kosakata_server_users', next);
       return next;
     });
+    setUsers(prev => {
+      const next = prev.map(u => u.id === safe.id
+        ? { ...u, ...safe, ...(profileForm.password ? { password: profileForm.password } : {}) }
+        : u);
+      LS.set('kosakata_users', next);
+      return next;
+    });
     setProfileForm(prev => ({ ...prev, password: '' }));
     setProfileBusy(false);
     setProfileSaved(true);
@@ -1522,6 +1599,7 @@ export default function App() {
     if (r?.ok && Array.isArray(r.data)) {
       setServerUsers(r.data);
       LS.set('kosakata_server_users', r.data);
+      syncUsersFromServer(r.data);
     } else if (!r?.status) {
       const cached = LS.get('kosakata_server_users', null);
       if (Array.isArray(cached)) setServerUsers(cached);
@@ -1998,11 +2076,16 @@ export default function App() {
                           {t.used ? `Dipakai oleh ${t.usedBy}` : 'Belum dipakai'}{isStaff ? ` · ${t.teacherName}` : ''}
                         </p>
                       </div>
-                      {!t.used && (
-                        <button onClick={() => copyToken(t.code)} className={`px-3 py-1.5 border rounded-full text-xs font-medium flex items-center gap-1.5 shrink-0 ${theme.btnSecondary} ${focusRing}`}>
-                          {copiedToken === t.code ? <><Check className="w-3.5 h-3.5" strokeWidth={1.75} /> Tersalin</> : <><Copy className="w-3.5 h-3.5" strokeWidth={1.75} /> Salin</>}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {!t.used && (
+                          <button onClick={() => copyToken(t.code)} className={`px-3 py-1.5 border rounded-full text-xs font-medium flex items-center gap-1.5 ${theme.btnSecondary} ${focusRing}`}>
+                            {copiedToken === t.code ? <><Check className="w-3.5 h-3.5" strokeWidth={1.75} /> Tersalin</> : <><Copy className="w-3.5 h-3.5" strokeWidth={1.75} /> Salin</>}
+                          </button>
+                        )}
+                        <button onClick={() => handleDeleteToken(t)} disabled={deletingTokenCode === t.code} title="Hapus token" aria-label={`Hapus token ${t.code}`} className={`p-2 border rounded-full ${theme.btnSecondary} ${focusRing} disabled:opacity-50`}>
+                          {deletingTokenCode === t.code ? <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} /> : <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />}
                         </button>
-                      )}
+                      </div>
                     </div>
                   ))}
                 </div>

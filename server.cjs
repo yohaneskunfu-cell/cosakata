@@ -22,6 +22,11 @@ const app = express();
 const trustProxy = String(process.env.TRUST_PROXY || '').trim();
 if (trustProxy) app.set('trust proxy', trustProxy);
 const clientAddress = (req) => req.ip || req.socket?.remoteAddress || 'unknown';
+const jsonError = (res, status, error, code) => res.status(status).json({ error, ...(code ? { code } : {}) });
+const authRequired = (res) => jsonError(res, 401, 'Login diperlukan.', 'AUTH_REQUIRED');
+const forbidden = (res, message) => jsonError(res, 403, message || 'Tidak memiliki izin.', 'FORBIDDEN');
+const unavailable = (res, message, code = 'SERVICE_UNAVAILABLE') => jsonError(res, 503, message || 'Server sementara tidak tersedia. Coba lagi sebentar.', code);
+const aiUnavailable = (res, message, code = 'AI_NOT_CONFIGURED') => unavailable(res, message, code);
 let store = null;
 let storePromise = null;
 function getStorePromise() {
@@ -37,26 +42,65 @@ function getStorePromise() {
     }
   return storePromise;
 }
+const PROJECT_ROOT = __dirname;
 const PORT = process.env.PORT || 5000;
-const IS_PRODUCTION = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const IS_PRODUCTION = process.env.NODE_ENV === 'production' || IS_VERCEL;
 const DEV_JWT_SECRET = 'kosakata-yuk-dev-secret';
 const JWT_SECRET = process.env.JWT_SECRET || DEV_JWT_SECRET;
-const CONFIG_ERROR = IS_PRODUCTION
+const HAS_MYSQL_CONFIG = Boolean(
+  process.env.DATABASE_URL || process.env.MYSQL_URL || process.env.MYSQLHOST ||
+  process.env.MYSQLDATABASE || process.env.MYSQLUSER
+);
+const HAS_PERSISTENT_DB = Boolean(
+  process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || HAS_MYSQL_CONFIG
+);
+const ALLOW_EPHEMERAL_SQLITE = process.env.ALLOW_EPHEMERAL_SQLITE === 'true' || process.env.ALLOW_SQLITE_FALLBACK === 'true';
+const JWT_CONFIG_ERROR = IS_PRODUCTION
   ? (!process.env.JWT_SECRET
-    ? 'JWT_SECRET wajib diisi saat NODE_ENV=production.'
+    ? 'JWT_SECRET wajib diisi saat NODE_ENV=production atau VERCEL.'
     : (JWT_SECRET === DEV_JWT_SECRET
       ? 'JWT_SECRET tidak boleh memakai nilai default; gunakan nilai acak yang tetap.'
       : null))
   : null;
+const DB_CONFIG_ERROR = IS_PRODUCTION && !HAS_PERSISTENT_DB && !ALLOW_EPHEMERAL_SQLITE
+  ? 'Database persisten belum dikonfigurasi. Isi TURSO_DATABASE_URL + TURSO_AUTH_TOKEN atau MYSQL*/DATABASE_URL di Vercel. Set ALLOW_EPHEMERAL_SQLITE=true hanya untuk pengujian.'
+  : null;
+const CONFIG_ERROR = JWT_CONFIG_ERROR || DB_CONFIG_ERROR;
+const CONFIG_STATUS = DB_CONFIG_ERROR && !JWT_CONFIG_ERROR ? 503 : 500;
+const CONFIG_CODE = DB_CONFIG_ERROR && !JWT_CONFIG_ERROR ? 'DB_NOT_CONFIGURED' : 'SERVER_CONFIG_ERROR';
 if (CONFIG_ERROR) console.error(CONFIG_ERROR);
-const DB_PATH = process.env.DB_PATH || (process.env.VERCEL ? path.join('/tmp', 'database.sqlite') : path.join(__dirname, 'database.sqlite'));
+// File lama `database.sqlite` didahulukan agar akun, token, dan pesan yang
+// sudah ada tidak hilang ketika direktori `data/` diperkenalkan. Memilih
+// database yang salah membuat sesi lama ditolak 401 dan token BN dianggap
+// tidak valid, jadi urutannya harus stabil dan terdokumentasi.
+function pickLocalDbPath() {
+  const candidates = [
+    path.join(PROJECT_ROOT, 'database.sqlite'),
+    path.join(PROJECT_ROOT, 'data', 'database.sqlite'),
+    path.join(PROJECT_ROOT, 'data', 'cosakata.db'),
+  ];
+  return candidates.find(file => fs.existsSync(file)) || candidates[candidates.length - 1];
+}
+const DB_PATH = process.env.DB_PATH
+  ? path.resolve(process.cwd(), process.env.DB_PATH)
+  : IS_VERCEL
+    ? path.join('/tmp', 'cosakata.sqlite')
+    : pickLocalDbPath();
 
 const allowedOrigins = String(process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 app.use(cors(allowedOrigins.length ? { origin: allowedOrigins } : (IS_PRODUCTION ? { origin: false } : {})));
 app.use(express.json({ limit: '1mb' }));
+app.use((req, res, next) => {
+  if (req.body == null) req.body = {};
+  next();
+});
 app.use(async (req, res, next) => {
-  if (CONFIG_ERROR) return res.status(500).json({ error: CONFIG_ERROR });
-  try { await getStorePromise(); next(); } catch (err) { console.error('DB init failed:', err); res.status(500).json({ error: 'Server gagal inisialisasi database.' }); }
+  if (CONFIG_ERROR) return jsonError(res, CONFIG_STATUS, CONFIG_ERROR, CONFIG_CODE);
+  try { await getStorePromise(); next(); } catch (err) {
+    console.error('DB init failed:', err);
+    return unavailable(res, 'Database belum tersedia. Periksa konfigurasi database server.', 'DB_UNAVAILABLE');
+  }
 });
 
 /* ------------------------------------------------------------------ */
@@ -298,6 +342,10 @@ class SqliteStore {
   async init() {
     this.db.exec(SCHEMA);
     try { this.db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;'); } catch { /* kolom sudah ada */ }
+    try { this.db.exec('ALTER TABLE users ADD COLUMN email VARCHAR(128);'); } catch { /* kolom sudah ada */ }
+    try { this.db.exec('ALTER TABLE users ADD COLUMN nama VARCHAR(128);'); } catch { /* kolom sudah ada */ }
+    try { this.db.exec('ALTER TABLE users ADD COLUMN token TEXT;'); } catch { /* kolom sudah ada */ }
+    try { this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email);'); } catch { /* indeks sudah ada */ }
     try { this.db.exec('ALTER TABLE users ADD COLUMN avatar LONGTEXT;'); } catch { /* kolom sudah ada */ }
     try { this.db.exec('ALTER TABLE messages ADD COLUMN edited_at BIGINT;'); } catch { /* kolom sudah ada */ }
     try { this.db.exec('ALTER TABLE messages ADD COLUMN deleted_at BIGINT;'); } catch { /* kolom sudah ada */ }
@@ -659,6 +707,11 @@ class SqliteStore {
     return info.changes > 0;
   }
 
+  async deleteToken(code) {
+    const info = this.db.prepare('DELETE FROM tokens WHERE code = ?').run(code);
+    return info.changes > 0;
+  }
+
   async listRecords(kind) {
     return this.db.prepare('SELECT data FROM records WHERE kind = ? ORDER BY created_at DESC').all(kind)
       .map(row => JSON.parse(row.data));
@@ -728,6 +781,10 @@ class MysqlStore {
     const statements = SCHEMA.split(';').map(s => s.trim()).filter(Boolean);
     for (const sql of statements) await this.pool.query(sql);
     try { await this.pool.query('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0'); } catch { /* kolom sudah ada */ }
+    try { await this.pool.query('ALTER TABLE users ADD COLUMN email VARCHAR(128)'); } catch { /* kolom sudah ada */ }
+    try { await this.pool.query('ALTER TABLE users ADD COLUMN nama VARCHAR(128)'); } catch { /* kolom sudah ada */ }
+    try { await this.pool.query('ALTER TABLE users ADD COLUMN token TEXT'); } catch { /* kolom sudah ada */ }
+    try { await this.pool.query('CREATE UNIQUE INDEX idx_users_email ON users (email)'); } catch { /* indeks sudah ada */ }
     try { await this.pool.query('ALTER TABLE users ADD COLUMN avatar LONGTEXT'); } catch { /* kolom sudah ada */ }
     try { await this.pool.query('ALTER TABLE messages ADD COLUMN edited_at BIGINT'); } catch { /* kolom sudah ada */ }
     try { await this.pool.query('ALTER TABLE messages ADD COLUMN deleted_at BIGINT'); } catch { /* kolom sudah ada */ }
@@ -1109,6 +1166,11 @@ class MysqlStore {
     return result.affectedRows > 0;
   }
 
+  async deleteToken(code) {
+    const result = await this.query('DELETE FROM tokens WHERE code = ?', [code]);
+    return result.affectedRows > 0;
+  }
+
   async listRecords(kind) {
     const rows = await this.query('SELECT data FROM records WHERE kind = ? ORDER BY created_at DESC', [kind]);
     return rows.map(row => JSON.parse(row.data));
@@ -1159,6 +1221,10 @@ class LibsqlStore extends MysqlStore {
     await this.client.executeMultiple(SCHEMA);
     for (const sql of [
       'ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE users ADD COLUMN email VARCHAR(128)',
+      'ALTER TABLE users ADD COLUMN nama VARCHAR(128)',
+      'ALTER TABLE users ADD COLUMN token TEXT',
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email)',
       'ALTER TABLE users ADD COLUMN avatar LONGTEXT',
       'ALTER TABLE messages ADD COLUMN edited_at BIGINT',
       'ALTER TABLE messages ADD COLUMN deleted_at BIGINT',
@@ -1248,6 +1314,7 @@ class LibsqlStore extends MysqlStore {
 }
 
 async function createStore() {
+  const connectionErrors = [];
   const tursoUrl = String(process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || '').trim();
   if (tursoUrl) {
     try {
@@ -1257,13 +1324,10 @@ async function createStore() {
       return store;
     } catch (err) {
       console.error('Turso/libSQL gagal terhubung:', err.message);
-      if (IS_PRODUCTION) throw err;
+      connectionErrors.push(`Turso/libSQL: ${err.message}`);
     }
   }
-  const hasMysql = Boolean(
-    process.env.DATABASE_URL || process.env.MYSQL_URL || process.env.MYSQLHOST,
-  );
-  if (hasMysql) {
+  if (HAS_MYSQL_CONFIG) {
     try {
       const store = new MysqlStore();
       await store.init();
@@ -1271,14 +1335,17 @@ async function createStore() {
       return store;
     } catch (err) {
       console.error('MySQL gagal terhubung:', err.message);
-      if (IS_PRODUCTION && process.env.ALLOW_SQLITE_FALLBACK !== 'true') throw err;
-      console.warn('Memakai SQLite sebagai cadangan.');
+      connectionErrors.push(`MySQL: ${err.message}`);
     }
   }
-  const store = new SqliteStore(DB_PATH);
-  await store.init();
-  console.log('Database: SQLite (' + DB_PATH + ')');
-  return store;
+  if (!IS_PRODUCTION || ALLOW_EPHEMERAL_SQLITE) {
+    const store = new SqliteStore(DB_PATH);
+    await store.init();
+    console.log('Database: SQLite (' + DB_PATH + ')');
+    if (IS_PRODUCTION) console.warn('SQLite bersifat sementara di serverless. Gunakan Turso/MySQL untuk data persisten.');
+    return store;
+  }
+  throw new Error('Tidak ada database persisten yang tersedia.' + (connectionErrors.length ? ' ' + connectionErrors.join(' | ') : ''));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1363,22 +1430,25 @@ function studentSeesContent(me, item) {
 async function authUser(store, req) {
   const header = req.headers.authorization || '';
   if (!header.startsWith('Bearer ')) return null;
+  const token = header.slice(7);
+  if (!token) return null;
+  let payload;
   try {
-    const token = header.slice(7);
-    if (!token) return null;
-    const payload = jwt.verify(token, JWT_SECRET);
-    const userId = payload.id || payload.userId || payload.sub;
-    if (!userId) return null;
-    if (await store.isTokenRevoked(payload.jti)) return null;
-    const user = await store.findUserById(userId);
-    if (!user) return null;
-    if (payload.ver !== undefined && payload.ver !== (Number(user.tokenVersion) || 0)) return null;
-    if (payload.role && payload.role !== user.role) return null;
-    if (!payload.jti && user.token && user.token !== token) return null;
-    return user;
+    payload = jwt.verify(token, JWT_SECRET);
   } catch {
     return null;
   }
+  const userId = payload.id || payload.userId || payload.sub;
+  if (!userId) return null;
+  const [revoked, user] = await Promise.all([
+    store.isTokenRevoked(payload.jti),
+    store.findUserById(userId),
+  ]);
+  if (revoked || !user) return null;
+  if (payload.ver !== undefined && payload.ver !== (Number(user.tokenVersion) || 0)) return null;
+  if (payload.role && payload.role !== user.role) return null;
+  if (!payload.jti && user.token && user.token !== token) return null;
+  return user;
 }
 
 async function seedUsers(store) {
@@ -1513,7 +1583,7 @@ app.post('/api/login', async (req, res) => {
 app.post('/api/logout', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const token = String(req.headers.authorization || '').slice(7);
     const payload = jwt.decode(token);
     if (payload?.jti) await store.revokeToken(payload.jti, me.id, Number(payload.exp || 0) * 1000);
@@ -1610,7 +1680,7 @@ app.post('/api/register', async (req, res) => {
 app.get('/api/reports', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     let items = await store.listRecords('report');
     if (!isStaffRole(me)) items = items.filter(r => r.userId === me.id);
     return res.json(items);
@@ -1622,15 +1692,15 @@ app.get('/api/reports', async (req, res) => {
 app.get('/api/users', async (req, res) => {
   try {
     const staff = await authUser(store, req);
-    if (!staff) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!staff) return authRequired(res);
     if (!isStaffRole(staff)) {
-      return res.status(403).json({ error: 'Hanya guru atau admin yang bisa melihat daftar akun.' });
+      return forbidden(res, 'Hanya guru atau admin yang bisa melihat daftar akun.');
     }
     const accounts = await store.listUsers();
     return res.json(accounts.map(publicUser));
   } catch (err) {
     console.error('Gagal memuat daftar akun:', err);
-    return res.status(500).json({ error: 'Server gagal memuat daftar akun.' });
+    return unavailable(res, 'Server sementara gagal memuat daftar akun.', 'ACCOUNTS_UNAVAILABLE');
   }
 });
 
@@ -1638,11 +1708,11 @@ app.get('/api/users', async (req, res) => {
 app.get('/api/me', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     return res.json(publicUser(me));
   } catch (err) {
     console.error('Gagal memuat profil:', err);
-    return res.status(500).json({ error: 'Server gagal memuat profil.' });
+    return unavailable(res, 'Server sementara gagal memuat profil.', 'PROFILE_UNAVAILABLE');
   }
 });
 
@@ -1650,7 +1720,7 @@ app.get('/api/me', async (req, res) => {
 app.put('/api/me', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const body = req.body || {};
     const name = body.name != null ? String(body.name).trim() : null;
     const username = body.username != null ? String(body.username).trim() : null;
@@ -1696,7 +1766,7 @@ app.put('/api/me', async (req, res) => {
 app.put('/api/users/:id', async (req, res) => {
   try {
     const staff = await authUser(store, req);
-    if (!staff) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!staff) return authRequired(res);
     if (!isStaffRole(staff)) {
       return res.status(403).json({ error: 'Hanya guru atau admin yang bisa mengubah akun.' });
     }
@@ -1750,7 +1820,7 @@ app.put('/api/users/:id', async (req, res) => {
 app.delete('/api/users/:id', async (req, res) => {
   try {
     const staff = await authUser(store, req);
-    if (!staff) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!staff) return authRequired(res);
     if (!isStaffRole(staff)) {
       return res.status(403).json({ error: 'Hanya guru atau admin yang bisa menghapus akun.' });
     }
@@ -1772,7 +1842,7 @@ app.delete('/api/users/:id', async (req, res) => {
 app.get('/api/friends', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     if (me.role !== 'siswa') return res.status(403).json({ error: 'Fitur teman hanya untuk siswa.' });
     const [friendships, users] = await Promise.all([store.listFriendships(me.id), store.listUsers()]);
     const byId = new Map(users.map(u => [u.id, u]));
@@ -1822,7 +1892,7 @@ app.get('/api/friends', async (req, res) => {
 app.post('/api/friends', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     if (me.role !== 'siswa') return res.status(403).json({ error: 'Fitur teman hanya untuk siswa.' });
     const userId = String(req.body?.userId || '').trim();
     const username = String(req.body?.username || '').trim();
@@ -1855,7 +1925,7 @@ app.post('/api/friends', async (req, res) => {
 app.post('/api/friends/:id/accept', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const friendship = await store.findFriendshipById(req.params.id);
     if (!friendship) return res.status(404).json({ error: 'Permintaan teman tidak ditemukan.' });
     if (friendship.receiverId !== me.id || friendship.status !== 'pending') {
@@ -1872,7 +1942,7 @@ app.post('/api/friends/:id/accept', async (req, res) => {
 
 async function removeFriendship(req, res, requireReceiver = false) {
   const me = await authUser(store, req);
-  if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+  if (!me) return authRequired(res);
   const friendship = await store.findFriendshipById(req.params.id);
   if (!friendship) return res.status(404).json({ error: 'Permintaan teman tidak ditemukan.' });
   if (friendship.requesterId !== me.id && friendship.receiverId !== me.id) {
@@ -1904,7 +1974,7 @@ app.delete('/api/friends/:id', async (req, res) => {
 app.get('/api/channel/messages', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const messages = await store.listChannelMessages();
     return res.json(messages.map(m => ({ ...m, canEdit: canModifyChannelMessage(me, m) })));
   } catch (err) {
@@ -1916,7 +1986,7 @@ app.get('/api/channel/messages', async (req, res) => {
 app.post('/api/channel/messages', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     if (!isStaffRole(me)) return res.status(403).json({ error: 'Hanya Admin atau Guru yang bisa mengirim pengumuman.' });
     const text = String(req.body?.text || '').trim().slice(0, 2000);
     if (!text) return res.status(400).json({ error: 'Isi pengumuman diperlukan.' });
@@ -1940,7 +2010,7 @@ app.post('/api/channel/messages', async (req, res) => {
 app.put('/api/channel/messages/:id', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const message = await store.findChannelMessage(req.params.id);
     if (!message) return res.status(404).json({ error: 'Pengumuman tidak ditemukan.' });
     if (!canModifyChannelMessage(me, message)) {
@@ -1959,7 +2029,7 @@ app.put('/api/channel/messages/:id', async (req, res) => {
 app.delete('/api/channel/messages/:id', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const message = await store.findChannelMessage(req.params.id);
     if (!message) return res.status(404).json({ error: 'Pengumuman tidak ditemukan.' });
     if (!canModifyChannelMessage(me, message)) {
@@ -1976,7 +2046,7 @@ app.delete('/api/channel/messages/:id', async (req, res) => {
 app.get('/api/vocab', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const category = String(req.query.category || '').trim().slice(0, 64);
     return res.json(await store.listVocabulary(category || null));
   } catch (err) {
@@ -1988,7 +2058,7 @@ app.get('/api/vocab', async (req, res) => {
 app.get('/api/study/shares', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const otherId = String(req.query.with || '').trim();
     if (!otherId) return res.status(400).json({ error: 'Parameter with diperlukan.' });
     const other = await store.findUserById(otherId);
@@ -2013,7 +2083,7 @@ app.get('/api/study/shares', async (req, res) => {
 app.post('/api/study/shares', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const toUserId = String(req.body?.toUserId || '').trim();
     const kind = String(req.body?.kind || '').trim();
     const payload = req.body?.payload;
@@ -2048,7 +2118,7 @@ app.post('/api/study/shares', async (req, res) => {
 app.delete('/api/study/shares/:id', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const share = await store.findStudyShare(req.params.id);
     if (!share) return res.status(404).json({ error: 'Kiriman tidak ditemukan.' });
     if (share.fromUserId !== me.id && share.toUserId !== me.id) {
@@ -2066,7 +2136,7 @@ app.delete('/api/study/shares/:id', async (req, res) => {
 app.get('/api/messages/contacts', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const [users, messages, friendships] = await Promise.all([
       store.listUsers(),
       store.listMessagesForUser(me.id),
@@ -2108,39 +2178,41 @@ app.get('/api/messages/contacts', async (req, res) => {
     return res.json(contacts);
   } catch (err) {
     console.error('Gagal memuat kontak pesan:', err);
-    return res.status(500).json({ error: 'Server gagal memuat kontak pesan.' });
+    return unavailable(res, 'Server sementara gagal memuat kontak pesan.', 'MESSAGES_UNAVAILABLE');
   }
 });
 
 app.get('/api/messages', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const otherId = String(req.query.with || '').trim();
     if (!otherId) return res.status(400).json({ error: 'Parameter with diperlukan.' });
     const other = await store.findUserById(otherId);
-    if (!other || !(await messagePermission(store, me, other))) {
-      return res.status(403).json({ error: 'Tidak bisa mengakses percakapan ini.' });
+    if (!other) return jsonError(res, 404, 'Akun tujuan tidak ditemukan.', 'USER_NOT_FOUND');
+    if (!(await messagePermission(store, me, other))) {
+      return forbidden(res, 'Tidak bisa mengakses percakapan ini.');
     }
     await store.markMessagesRead(me.id, otherId, Date.now());
     const thread = await store.listMessagesBetween(me.id, otherId);
     return res.json(thread);
   } catch (err) {
     console.error('Gagal memuat pesan:', err);
-    return res.status(500).json({ error: 'Server gagal memuat pesan.' });
+    return unavailable(res, 'Server sementara gagal memuat pesan.', 'MESSAGES_UNAVAILABLE');
   }
 });
 
 app.post('/api/messages', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const toUserId = String(req.body?.toUserId || '').trim();
     const text = String(req.body?.text || '').trim().slice(0, 2000);
     if (!toUserId || !text) return res.status(400).json({ error: 'Penerima dan pesan diperlukan.' });
     const other = await store.findUserById(toUserId);
-    if (!other || (await messagePermission(store, me, other)) !== 'send') {
-      return res.status(403).json({ error: 'Tidak bisa mengirim pesan ke akun ini. Tambahkan teman dan tunggu konfirmasi terlebih dahulu.' });
+    if (!other) return jsonError(res, 404, 'Akun tujuan tidak ditemukan.', 'USER_NOT_FOUND');
+    if ((await messagePermission(store, me, other)) !== 'send') {
+      return forbidden(res, 'Tidak bisa mengirim pesan ke akun ini. Tambahkan teman dan tunggu konfirmasi terlebih dahulu.');
     }
     const message = {
       id: crypto.randomUUID(),
@@ -2154,32 +2226,33 @@ app.post('/api/messages', async (req, res) => {
     return res.status(201).json(message);
   } catch (err) {
     console.error('Gagal mengirim pesan:', err);
-    return res.status(500).json({ error: 'Server gagal mengirim pesan.' });
+    return unavailable(res, 'Server sementara gagal mengirim pesan.', 'MESSAGES_UNAVAILABLE');
   }
 });
 
 app.post('/api/messages/read', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const otherId = String(req.body?.withUserId || '').trim();
     if (!otherId) return res.status(400).json({ error: 'Parameter withUserId diperlukan.' });
     const other = await store.findUserById(otherId);
-    if (!other || !(await messagePermission(store, me, other))) {
-      return res.status(403).json({ error: 'Percakapan tidak ditemukan.' });
+    if (!other) return jsonError(res, 404, 'Akun tujuan tidak ditemukan.', 'USER_NOT_FOUND');
+    if (!(await messagePermission(store, me, other))) {
+      return forbidden(res, 'Percakapan tidak ditemukan.');
     }
     await store.markMessagesRead(me.id, otherId, Date.now());
     return res.json({ ok: true });
   } catch (err) {
     console.error('Gagal menandai pesan dibaca:', err);
-    return res.status(500).json({ error: 'Server gagal menandai pesan dibaca.' });
+    return unavailable(res, 'Server sementara gagal menandai pesan dibaca.', 'MESSAGES_UNAVAILABLE');
   }
 });
 
 app.get('/api/tokens', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     if (!isStaffRole(me)) return res.status(403).json({ error: 'Hanya guru atau admin yang bisa melihat token.' });
     const items = await store.listTokens();
     return res.json(visibleTokensFor(me, items));
@@ -2192,7 +2265,7 @@ app.get('/api/tokens', async (req, res) => {
 app.get('/api/logs', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     if (!canMonitorLogs(me)) return res.status(403).json({ error: 'Hanya admin yang bisa memantau riwayat login.' });
     const items = await store.listRecords('log');
     return res.json(items);
@@ -2205,7 +2278,7 @@ app.get('/api/logs', async (req, res) => {
 app.delete('/api/logs', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     if (!canMonitorLogs(me)) return res.status(403).json({ error: 'Hanya admin yang bisa menghapus riwayat login.' });
     const count = await store.clearRecords('log');
     return res.json({ success: true, deleted: count });
@@ -2218,7 +2291,7 @@ app.delete('/api/logs', async (req, res) => {
 app.delete('/api/logs/:id', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     if (!canMonitorLogs(me)) return res.status(403).json({ error: 'Hanya admin yang bisa menghapus riwayat login.' });
     const deleted = await store.deleteRecord('log', req.params.id);
     if (!deleted) return res.status(404).json({ error: 'Log tidak ditemukan.' });
@@ -2232,7 +2305,7 @@ app.delete('/api/logs/:id', async (req, res) => {
 app.get('/api/announcements', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     let items = await store.listRecords('announcement');
     if (me.role === 'siswa') {
       items = items.filter(a => studentSeesContent(me, a));
@@ -2247,7 +2320,7 @@ app.get('/api/announcements', async (req, res) => {
 app.get('/api/quizzes', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     let items = await store.listRecords('quiz');
     if (me.role === 'siswa') {
       items = items.filter(q => studentSeesContent(me, q));
@@ -2324,11 +2397,12 @@ async function saveChatUserOnce(req, userId, userMsg) {
 async function handleGroqChat(req, res, { skipRateLimit = false } = {}) {
   try {
     const me = await authUser(store, req);
-    const clientKey = me?.id || clientAddress(req);
+    if (!me) return authRequired(res);
+    const clientKey = me.id || clientAddress(req);
     if (!skipRateLimit && !allowAiRequest(clientKey)) return res.status(429).json({ error: 'Terlalu banyak permintaan. Coba lagi sebentar.' });
     const apiKey = process.env.GROQ_API_KEY;
-    if (!apiKey) return res.status(503).json({ error: 'API key AI belum diatur. Tambahkan GROQ_API_KEY di .env server.' });
-    if (!Groq) return res.status(503).json({ error: 'Paket groq-sdk belum terpasang. Jalankan npm install.' });
+    if (!apiKey) return aiUnavailable(res, 'Layanan AI belum dikonfigurasi. Tambahkan GROQ_API_KEY di server.', 'AI_KEY_MISSING');
+    if (!Groq) return aiUnavailable(res, 'Paket groq-sdk belum terpasang. Jalankan npm install.', 'AI_SDK_MISSING');
 
     const userMsg = String(req.body?.message || '').trim().slice(0, 2000);
     if (!userMsg) return res.status(400).json({ error: 'Pesan kosong.' });
@@ -2399,14 +2473,14 @@ async function handleGroqChat(req, res, { skipRateLimit = false } = {}) {
 
     if (!reply) {
       if (lastErr) throw lastErr;
-      return res.status(502).json({ error: 'AI tidak memberikan jawaban.' });
+      return jsonError(res, 502, 'AI tidak memberikan jawaban.', 'AI_EMPTY_RESPONSE');
     }
     await saveChatMessage(chatUserId, 'assistant', reply);
     return res.json({ reply });
   } catch (err) {
     console.error('Chat AI error:', err?.status || '', err?.message || err);
-    const status = err?.status === 401 ? 502 : (err?.status || 500);
-    return res.status(status >= 400 && status < 600 ? status : 500).json({ error: 'Gagal menghubungi AI. Coba lagi sebentar.' });
+    const status = err?.status === 401 ? 502 : (err?.status || 502);
+    return jsonError(res, status >= 400 && status < 600 ? status : 502, 'Gagal menghubungi AI. Coba lagi sebentar.', 'AI_UPSTREAM_ERROR');
   }
 }
 
@@ -2415,16 +2489,17 @@ app.post('/api/chat', (req, res) => handleGroqChat(req, res));
 app.post('/api/asisten-kosakata', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    const clientKey = me?.id || clientAddress(req);
+    if (!me) return authRequired(res);
+    const clientKey = me.id || clientAddress(req);
     if (!allowAiRequest(clientKey)) return res.status(429).json({ error: 'Terlalu banyak permintaan. Coba lagi sebentar.' });
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       if (process.env.GROQ_API_KEY && Groq) return handleGroqChat(req, res, { skipRateLimit: true });
-      return res.status(503).json({ error: 'API key AI belum diatur. Tambahkan GEMINI_API_KEY atau GROQ_API_KEY di .env server.' });
+      return aiUnavailable(res, 'Layanan AI belum dikonfigurasi. Tambahkan GEMINI_API_KEY atau GROQ_API_KEY di server.', 'AI_KEY_MISSING');
     }
     if (!GoogleGenAI) {
       if (process.env.GROQ_API_KEY && Groq) return handleGroqChat(req, res, { skipRateLimit: true });
-      return res.status(503).json({ error: 'Paket @google/genai belum terpasang. Jalankan npm install.' });
+      return aiUnavailable(res, 'Paket @google/genai belum terpasang. Jalankan npm install.', 'AI_SDK_MISSING');
     }
 
     const userMsg = String(req.body?.message || '').trim().slice(0, 2000);
@@ -2473,7 +2548,7 @@ app.post('/api/asisten-kosakata', async (req, res) => {
 
     if (!reply) {
       if (lastErr) throw lastErr;
-      return res.status(502).json({ error: 'AI tidak memberikan jawaban.' });
+      return jsonError(res, 502, 'AI tidak memberikan jawaban.', 'AI_EMPTY_RESPONSE');
     }
     await saveChatMessage(chatUserId, 'assistant', reply);
     return res.json({ reply });
@@ -2483,9 +2558,9 @@ app.post('/api/asisten-kosakata', async (req, res) => {
       console.warn('Beralih ke Groq sebagai cadangan...');
       return handleGroqChat(req, res, { skipRateLimit: true });
     }
-    const rawStatus = Number(err?.status) || 500;
+    const rawStatus = Number(err?.status) || 502;
     const status = rawStatus === 401 || rawStatus === 403 ? 502 : rawStatus;
-    return res.status(status >= 400 && status < 600 ? status : 500).json({ error: 'Gagal menghubungi AI. Coba lagi sebentar.' });
+    return jsonError(res, status >= 400 && status < 600 ? status : 502, 'Gagal menghubungi AI. Coba lagi sebentar.', 'AI_UPSTREAM_ERROR');
   }
 });
 
@@ -2493,7 +2568,7 @@ app.post('/api/asisten-kosakata', async (req, res) => {
 app.get('/api/chat/history', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const limit = Math.min(Math.max(Math.floor(Number(req.query.limit)) || 100, 1), 500);
     const items = await store.listChatMessages(me.id, limit);
     return res.json(items);
@@ -2506,7 +2581,7 @@ app.get('/api/chat/history', async (req, res) => {
 app.delete('/api/chat/history', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const deleted = await store.clearChatMessages(me.id);
     return res.json({ success: true, deleted });
   } catch (err) {
@@ -2518,7 +2593,7 @@ app.delete('/api/chat/history', async (req, res) => {
 app.post('/api/tokens', async (req, res) => {
   try {
     const staff = await authUser(store, req);
-    if (!staff) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!staff) return authRequired(res);
     if (!isStaffRole(staff)) {
       return res.status(403).json({ error: 'Hanya guru atau admin yang bisa membuat token.' });
     }
@@ -2552,10 +2627,28 @@ app.post('/api/tokens', async (req, res) => {
   }
 });
 
+app.delete('/api/tokens/:code', async (req, res) => {
+  try {
+    const staff = await authUser(store, req);
+    if (!staff) return authRequired(res);
+    if (!isStaffRole(staff)) return forbidden(res, 'Hanya guru atau admin yang bisa menghapus token.');
+    const code = String(req.params.code || '').trim().toUpperCase();
+    const token = await store.findToken(code);
+    if (!token) return jsonError(res, 404, 'Token tidak ditemukan.', 'TOKEN_NOT_FOUND');
+    if (staff.role !== 'admin' && token.teacherId !== staff.id) return forbidden(res, 'Token ini bukan milikmu.');
+    const deleted = await store.deleteToken(code);
+    if (!deleted) return jsonError(res, 404, 'Token tidak ditemukan.', 'TOKEN_NOT_FOUND');
+    return res.json({ success: true, code });
+  } catch (err) {
+    console.error('Gagal menghapus token:', err);
+    return unavailable(res, 'Server sementara gagal menghapus token.', 'TOKEN_DELETE_FAILED');
+  }
+});
+
 app.post('/api/save-data', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const body = req.body || {};
     const kinds = { log: 'log', report: 'report', announcement: 'announcement', quiz: 'quiz' };
     const kind = kinds[body.type];
@@ -2632,7 +2725,7 @@ app.post('/api/save-data', async (req, res) => {
 app.get('/api/quiz-results', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const results = await store.listQuizResults(isStaffRole(me) ? null : me.id);
     return res.json(results);
   } catch (err) {
@@ -2644,7 +2737,7 @@ app.get('/api/quiz-results', async (req, res) => {
 app.post('/api/quiz-results', async (req, res) => {
   try {
     const me = await authUser(store, req);
-    if (!me) return res.status(401).json({ error: 'Login diperlukan.' });
+    if (!me) return authRequired(res);
     const body = req.body || {};
     const total = Math.max(0, Math.min(10000, Math.floor(Number(body.total) || 0)));
     const score = Math.max(0, Math.min(total, Math.floor(Number(body.score) || 0)));
@@ -2678,7 +2771,7 @@ app.post('/api/quiz-results', async (req, res) => {
 app.delete('/api/announcements/:id', async (req, res) => {
   try {
     const staff = await authUser(store, req);
-    if (!staff) return res.status(401).json({ error: 'Belum masuk.' });
+    if (!staff) return authRequired(res);
     if (!isStaffRole(staff)) return res.status(403).json({ error: 'Tidak berhak menghapus pengumuman.' });
     const existing = await store.findRecord('announcement', req.params.id);
     if (!canReplaceRecord(staff, 'announcement', existing)) return res.status(403).json({ error: 'Pengumuman ini bukan milikmu.' });
@@ -2694,7 +2787,7 @@ app.delete('/api/announcements/:id', async (req, res) => {
 app.delete('/api/quizzes/:id', async (req, res) => {
   try {
     const staff = await authUser(store, req);
-    if (!staff) return res.status(401).json({ error: 'Belum masuk.' });
+    if (!staff) return authRequired(res);
     if (!isStaffRole(staff)) return res.status(403).json({ error: 'Tidak berhak menghapus soal.' });
     const existing = await store.findRecord('quiz', req.params.id);
     if (!canReplaceRecord(staff, 'quiz', existing)) return res.status(403).json({ error: 'Soal ini bukan milikmu.' });
@@ -2707,15 +2800,19 @@ app.delete('/api/quizzes/:id', async (req, res) => {
   }
 });
 
-app.use((req, res) => {
-  res.status(404).json({ error: 'Endpoint tidak ditemukan.' });
-});
+app.use((req, res) => jsonError(res, 404, 'Endpoint tidak ditemukan.', 'NOT_FOUND'));
 
 app.use((err, req, res, next) => {
-  console.error('Unhandled server error:', err);
+  const requestId = crypto.randomUUID();
+  console.error('Unhandled server error', requestId, err);
   if (res.headersSent) return next(err);
-  const status = err?.type === 'entity.too.large' ? 413 : (err?.status || 500);
-  res.status(status >= 400 && status < 600 ? status : 500).json({ error: 'Permintaan gagal diproses.' });
+  const rawStatus = err?.type === 'entity.too.large' ? 413 : (err?.status || 503);
+  const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 503;
+  const code = status === 413 ? 'PAYLOAD_TOO_LARGE' : status === 503 ? 'SERVICE_UNAVAILABLE' : 'REQUEST_FAILED';
+  const message = status === 503
+    ? 'Server sementara tidak tersedia. Coba lagi sebentar.'
+    : 'Permintaan gagal diproses.';
+  return res.status(status).json({ error: message, code, requestId });
 });
 
 /* ------------------------------------------------------------------ */
