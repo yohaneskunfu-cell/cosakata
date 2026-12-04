@@ -1753,10 +1753,17 @@ app.put('/api/me', async (req, res) => {
     }
     if (avatar !== undefined) fields.avatar = avatar;
     await store.updateUser(me.id, fields);
-    if (password !== null) await store.updateUserToken(me.id, null);
 
     const updated = await store.findUserById(me.id);
-    return res.json(publicUser(updated));
+    // Ganti password menaikkan tokenVersion, sehingga token lama otomatis ditolak.
+    // Terbitkan token baru untuk perangkat ini supaya pengguna tidak ter-logout
+    // sendiri, sementara sesi di perangkat lain tetap berakhir.
+    let rotatedToken;
+    if (password !== null) {
+      rotatedToken = makeToken(updated);
+      await store.updateUserToken(me.id, rotatedToken);
+    }
+    return res.json({ ...publicUser(updated), ...(rotatedToken ? { token: rotatedToken } : {}) });
   } catch (err) {
     console.error('Gagal mengubah profil:', err);
     return res.status(500).json({ error: 'Server gagal mengubah profil.' });

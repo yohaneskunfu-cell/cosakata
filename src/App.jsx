@@ -395,8 +395,16 @@ export default function App() {
       setAnnSeen(LS.get('kosakata_ann_seen_' + value.user.id, 0));
     };
 
-    if (!stored?.user?.id || !stored.jwt || stored.authSchema !== SESSION_SCHEMA || isJwtExpired(stored.jwt) || isLegacyJwt(stored.jwt)) {
+    if (!stored?.user?.id || !stored.jwt || stored.authSchema !== SESSION_SCHEMA) {
       clearSession('');
+      finish();
+      return () => { cancelled = true; };
+    }
+
+    // Token sudah kedaluwarsa/tidak kompatibel: arahkan ke halaman masuk dengan
+    // alasan yang jelas, tanpa mengirim request terlindungi yang pasti 401.
+    if (isJwtExpired(stored.jwt) || isLegacyJwt(stored.jwt)) {
+      clearSession('Sesi berakhir. Silakan masuk lagi.');
       finish();
       return () => { cancelled = true; };
     }
@@ -1251,7 +1259,7 @@ export default function App() {
               </div>
               <div>
                 <label htmlFor="register-username" className={`block text-xs font-medium ${theme.subText} mb-2`}>Username</label>
-                <input id="register-username" type="text" autoComplete="username" required maxLength={64} pattern="[A-Za-z0-9_.-]+" value={regForm.username} onChange={(e) => setRegForm({ ...regForm, username: e.target.value })} className={fieldCls} placeholder="Tanpa spasi" />
+                <input id="register-username" type="text" autoComplete="username" required maxLength={64} pattern="[A-Za-z0-9_.\-]+" value={regForm.username} onChange={(e) => setRegForm({ ...regForm, username: e.target.value })} className={fieldCls} placeholder="Tanpa spasi" />
               </div>
               <div>
                 <label htmlFor="register-password" className={`block text-xs font-medium ${theme.subText} mb-2`}>Password (minimal 6 karakter)</label>
@@ -1568,9 +1576,12 @@ export default function App() {
       return;
     }
 
-    // Perbarui sesi tersimpan agar nama/foto baru langsung dipakai
+    // Perbarui sesi tersimpan agar nama/foto baru langsung dipakai.
+    // Jika password berubah, server menerbitkan token pengganti: pakai token itu
+    // supaya sesi di perangkat ini tetap valid dan tidak memicu 401/"sesi berakhir".
     const safe = stripSecret(updated);
-    const nextSession = { ...session, user: { ...user, ...safe } };
+    const nextSession = { ...session, jwt: updated?.token || session.jwt, user: { ...user, ...safe } };
+    if (updated?.token && session?.jwt) clearInvalidatedJwt(session.jwt);
     LS.set('kosakata_session', nextSession);
     setSession(nextSession);
     setServerUsers(prev => {

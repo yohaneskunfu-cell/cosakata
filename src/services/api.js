@@ -105,8 +105,10 @@ export async function api(path, { method = 'GET', body, jwt, timeoutMs = 12000, 
 }
 
 export const stripSecret = (user) => {
-  const { password, passwordHash, ...safe } = user;
+  if (!user || typeof user !== 'object') return user;
+  const { password, passwordHash, token, ...safe } = user;
   void password;
   void passwordHash;
+  void token;
   return safe;
 };
